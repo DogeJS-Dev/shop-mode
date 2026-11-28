@@ -2,8 +2,8 @@ import { assertNetwork, isBackendError, type DogeNetwork } from '@dogejs/backend
 import type { Network } from './config.js';
 import { serverFailure } from './servers.js';
 import { pausedText } from '../shared/public-service.js';
-import { matchSale, type SeenTx } from './match.js';
-import { isOpen, SALE_EXPIRES_MS, type Sale, type SaleEvent } from './sale.js';
+import { matchSale, partialFor, type SeenTx } from './match.js';
+import { expiresAt, isOpen, type Sale, type SaleEvent } from './sale.js';
 
 /** The small part of a backend that payment detection uses. EsploraLiteBackend fits, and so does the demo backend. */
 export interface Source {
@@ -27,36 +27,85 @@ export interface PollResult {
 /** Transactions already used by another sale never pay a second one. */
 function claimedTxids(sales: readonly Sale[]): Set<string> {
   const s = new Set<string>();
-  for (const x of sales) if (x.txid && (x.status === 'paid' || x.status === 'waiting')) s.add(x.txid);
+  for (const x of sales) {
+    if (x.status !== 'paid' && x.status !== 'waiting' && x.status !== 'expired') continue;
+    if (x.txid) s.add(x.txid);
+    if (x.status !== 'paid') continue;
+    for (const t of x.txids ?? []) s.add(t);
+  }
   return s;
 }
 
+export interface PollOptions {
+  /**
+   * The transactions already on each address when the till first looked for a sale, by sale id. pollSales
+   * fills it in on a sale's first poll; only later transactions count as payments in parts. Keep one per page.
+   */
+  baseline?: Map<string, Set<string>>;
+  /** Expired sales to look for too ("Check now" on an expired sale). */
+  include?: ReadonlySet<string>;
+  /** Most transactions to read per address (default 50). */
+  limit?: number;
+}
+
+/** Large stand-in tip used to rank matches before the real tip is known (only order matters then). */
+const NO_TIP = 2 ** 40;
+
 /**
- * One round of payment detection. Expires old waiting sales, reads each address's recent transactions once,
- * and reports which waiting sales have been paid (with the confirmations seen). Nothing is changed here:
- * the caller applies the updates with `transition`.
+ * One round of payment detection. Expires waiting sales whose time ran out with nothing seen, reads each
+ * address's recent transactions once, and reports which sales have been paid (with the confirmations seen),
+ * seen, or paid in part. The chain tip is asked for only when a matching transaction is confirmed, so a
+ * round usually costs one request. Nothing is changed here: the caller applies the updates with `transition`.
  */
-export async function pollSales(source: Source, sales: readonly Sale[], now: number, network: Network): Promise<PollResult> {
+export async function pollSales(source: Source, sales: readonly Sale[], now: number, network: Network, opts: PollOptions = {}): Promise<PollResult> {
   const updates: SaleUpdate[] = [];
-  const waiting: Sale[] = [];
+  const watch: Sale[] = [];
   for (const s of sales) {
-    if (!isOpen(s)) continue;
-    if (now - s.createdAt >= SALE_EXPIRES_MS) updates.push({ saleId: s.id, event: { type: 'expire' } });
-    else if (s.network === network) waiting.push(s);
+    const included = s.status === 'expired' && opts.include?.has(s.id);
+    if (!isOpen(s) && !included) continue;
+    if (isOpen(s) && !s.txid && now >= expiresAt(s)) {
+      updates.push({ saleId: s.id, event: { type: 'expire' } });
+      if (!opts.include?.has(s.id)) continue;
+    }
+    if (s.network === network) watch.push(s);
   }
-  if (waiting.length === 0) return { updates };
+  if (watch.length === 0) return { updates };
   const claimed = claimedTxids(sales);
   const byAddress = new Map<string, Sale[]>();
-  for (const s of waiting) byAddress.set(s.address, [...(byAddress.get(s.address) ?? []), s]);
+  for (const s of watch) byAddress.set(s.address, [...(byAddress.get(s.address) ?? []), s]);
+  let tip: number | undefined;
+  const getTip = async (): Promise<number> => (tip ??= await source.getTipHeight());
   try {
-    const tip = await source.getTipHeight();
     for (const [address, list] of byAddress) {
-      const txs = await source.getAddressTransactions(address, { limit: 50 });
+      const txs = await source.getAddressTransactions(address, { limit: opts.limit ?? 50 });
+      const solo = list.length === 1 && sales.filter((x) => x.address === address && (isOpen(x) || opts.include?.has(x.id))).length === 1;
       for (const s of list) {
-        const m = matchSale(s, txs, tip, new Set([...claimed].filter((t) => t !== s.txid)));
-        if (!m) continue;
-        claimed.add(m.txid);
-        if (s.txid !== m.txid || s.confirmations !== m.confirmations) updates.push({ saleId: s.id, event: { type: 'seen', txid: m.txid, confirmations: m.confirmations, at: now } });
+        const others = new Set([...claimed].filter((t) => t !== s.txid && !(s.txids ?? []).includes(t)));
+        let m = matchSale(s, txs, NO_TIP, others);
+        if (m && m.confirmations > 0) m = matchSale(s, txs, await getTip(), others);
+        let first = false;
+        if (opts.baseline && !opts.baseline.has(s.id)) {
+          first = true;
+          opts.baseline.set(s.id, new Set(txs.filter((t) => t.txid !== m?.txid).map((t) => t.txid)));
+        }
+        if (m) {
+          claimed.add(m.txid);
+          if (s.txid !== m.txid || s.confirmations !== m.confirmations || s.status === 'expired') updates.push({ saleId: s.id, event: { type: 'seen', txid: m.txid, confirmations: m.confirmations, at: now } });
+          continue;
+        }
+        if (!solo || first || !opts.baseline) continue;
+        const before = opts.baseline.get(s.id) ?? new Set<string>();
+        let p = partialFor(s, txs, null, others, before);
+        if (!p) continue;
+        if (p.confirmations > 0) p = partialFor(s, txs, await getTip(), others, before) ?? p;
+        const want = BigInt(s.koinu);
+        if (p.received === want) {
+          for (const t of p.txids) claimed.add(t);
+          const last = p.txids[p.txids.length - 1] as string;
+          updates.push({ saleId: s.id, event: { type: 'seen', txid: last, confirmations: p.confirmations, at: now, txids: p.txids } });
+        } else if (s.receivedKoinu !== p.received.toString()) {
+          updates.push({ saleId: s.id, event: { type: 'partial', receivedKoinu: p.received.toString(), txids: p.txids } });
+        }
       }
     }
   } catch (e) {

@@ -1,5 +1,6 @@
 import { formatFiat, formatScaled, isFiat } from './money.js';
 import { STATUS_LABEL, type Sale } from './sale.js';
+import { decimalsOf } from './cart.js';
 
 /** One CSV field: quoted when needed, quotes doubled, and a leading = + - @ tab or CR neutralised so a spreadsheet never runs it as a formula. */
 export function csvField(value: string): string {
@@ -8,7 +9,14 @@ export function csvField(value: string): string {
   return /[",\r\n]/.test(v) || v !== v.trim() ? '"' + v.replace(/"/g, '""') + '"' : v;
 }
 
-const HEADER = ['Date (UTC)', 'Status', 'Amount', 'Currency', 'DOGE (exact)', 'Rate (per DOGE)', 'Rate source', 'Note', 'Transaction id', 'Network', 'Address', 'Demo'];
+/** The 0.2 columns first (spreadsheets made from older exports keep working), then the 0.3 ones. */
+const HEADER = ['Date (UTC)', 'Status', 'Amount', 'Currency', 'DOGE (exact)', 'Rate (per DOGE)', 'Rate source', 'Note', 'Transaction id', 'Network', 'Address', 'Demo', 'Items', 'Subtotal', 'Tax', 'Tip', 'Refund', 'Local time'];
+
+function localIso(t: number): string {
+  const d = new Date(t);
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
 
 function iso(t: number): string {
   return new Date(t).toISOString().replace('T', ' ').slice(0, 19);
@@ -29,6 +37,12 @@ export function saleRow(s: Sale): string[] {
     s.network,
     s.address,
     s.demo ? 'yes' : '',
+    (s.lines ?? []).map((l) => `${l.qty} x ${l.name} @ ${formatScaled(BigInt(l.unit), decimalsOf(s.currency), 2)}`).join('; '),
+    s.subtotal !== undefined ? formatScaled(BigInt(s.subtotal), decimalsOf(s.currency), 2) : '',
+    s.tax ? formatScaled(BigInt(s.tax), decimalsOf(s.currency), 2) + (s.taxIncluded ? ' (included)' : '') : '',
+    s.tip ? formatScaled(BigInt(s.tip), decimalsOf(s.currency), 2) : '',
+    s.refund ? 'yes' + (s.refund.note ? ': ' + s.refund.note : '') : '',
+    localIso(s.createdAt),
   ];
 }
 

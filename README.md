@@ -72,7 +72,7 @@ The shared source it builds from (rates, server lists, storage, QR code) is vend
 
 ## Status
 
-Version 0.2.0. It is not published to npm yet. It has had no external security review. It is tested with unit tests and in a headless browser against fake servers. It has not been used with a real Esplora or electrs-doge server (the community servers were unreachable during development), and nothing has been run against the real Dogecoin network. Without a server the page cannot see payments and you mark sales as paid by hand. The free public service it can use for main network addresses (BlockCypher) is free and public, not run by DogeJS, and was built from captured responses; it has never been used with a real payment.
+Version 0.3.0. It is not published to npm yet. It has had no external security review. It is tested with unit tests and in a headless browser against fake servers. It has not been used with a real Esplora or electrs-doge server (the community servers were unreachable during development), and nothing has been run against the real Dogecoin network. Without a server the page cannot see payments and you mark sales as paid by hand. The free public service it can use for main network addresses (BlockCypher) is free and public, not run by DogeJS, and was built from captured responses; it has never been used with a real payment.
 
 ## Contributing
 

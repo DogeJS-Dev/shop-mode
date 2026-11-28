@@ -103,10 +103,11 @@ describe('matching payments by exact amount', () => {
     const s1 = mk({ id: '1', koinu: '1000000001' });
     const s2 = mk({ id: '2', koinu: '1000000002' });
     const src: Source = { name: 't', getTipHeight: async () => 100, getAddressTransactions: async () => [tx('x', 1_000_000_001n, false), tx('y', 1_000_000_002n, true, { blockHeight: 100, blockTime: 2000 })] };
-    const r = await pollSales(src, [s1, s2], 2_000_000, 'testnet');
+    const r = await pollSales(src, [s1, s2], 1_500_000, 'testnet');
     expect(r.updates.map((u) => [u.saleId, u.event.type])).toEqual([['1', 'seen'], ['2', 'seen']]);
-    const bad: Source = { ...src, getTipHeight: async () => { throw new Error('down'); } };
-    const e = await pollSales(bad, [s1], 2_000_000, 'testnet');
+    // 0.3: the tip is asked for only when a matching payment is confirmed, so a server that fails on the list fails the round
+    const bad: Source = { ...src, getAddressTransactions: async () => { throw new Error('down'); } };
+    const e = await pollSales(bad, [s1], 1_500_000, 'testnet');
     expect(e.error).toBeTruthy();
     expect(e.updates).toEqual([]);
   });
@@ -144,7 +145,8 @@ describe('sale state machine', () => {
     const exp = transition(mk(), { type: 'expire' });
     expect(exp.status).toBe('expired');
     expect(transition(exp, { type: 'mark', at: 1 }).status).toBe('marked');
-    expect(transition(exp, { type: 'seen', txid: 'a', confirmations: 5, at: 1 })).toBe(exp);
+    // 0.3: a payment found by "Check now" after the sale expired still completes it
+    expect(transition(exp, { type: 'seen', txid: 'a', confirmations: 5, at: 1 }).status).toBe('paid');
     expect(transition(mk({ status: 'cancelled' }), { type: 'mark', at: 1 }).status).toBe('cancelled');
   });
 });

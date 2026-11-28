@@ -1,5 +1,5 @@
 import { formatDogeText, formatFiat, isFiat, type FiatCurrency } from './money.js';
-import type { Sale } from './sale.js';
+import { counts, type Sale } from './sale.js';
 
 export interface Totals {
   count: number;
@@ -7,12 +7,12 @@ export interface Totals {
   fiat: Partial<Record<FiatCurrency, bigint>>;
 }
 
-/** Paid and Marked paid sales created at or after `since`. */
+/** Paid and Marked paid sales created at or after `since` (refunded ones left out). */
 export function totalsSince(sales: readonly Sale[], since: number): Totals {
   const t: Totals = { count: 0, koinu: 0n, fiat: {} };
   for (const s of sales) {
     if (s.createdAt < since) continue;
-    if (s.status !== 'paid' && s.status !== 'marked') continue;
+    if (!counts(s)) continue;
     t.count += 1;
     t.koinu += BigInt(s.koinu);
     if (isFiat(s.currency) && s.fiatMinor !== undefined) t.fiat[s.currency] = (t.fiat[s.currency] ?? 0n) + BigInt(s.fiatMinor);

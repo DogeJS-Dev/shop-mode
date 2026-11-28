@@ -1,35 +1,28 @@
 import { EsploraLiteBackend } from '@dogejs/backends/lite';
 import { addressHint, addressNetwork, DEFAULT_CONFIG, type Config } from './config.js';
 import { createSale } from './create.js';
-import { salesToCsv } from './csv.js';
 import { DEMO_ADDRESS, DEMO_NETWORK, DEMO_RATE_E8, DEMO_RATE_SOURCE, DemoSource } from './demo.js';
 import { checkServer, pollSales, type Source } from './detect.js';
-import { clear, copyWithFlash, downloadText, el, makeModal, put } from './dom.js';
-import {
-  CURRENCY_LABEL,
-  CURRENCY_SYMBOL,
-  FIAT_CURRENCIES,
-  formatDogeText,
-  formatFiat,
-  formatScaled,
-  groupThousands,
-  isFiat,
-  pressKey,
-  tagDigits,
-  type Currency,
-  type FiatCurrency,
-} from './money.js';
+import { clear, copyWithFlash, downloadText, el, makeModal, put, type Modal } from './dom.js';
+import { CURRENCY_SYMBOL, FIAT_CURRENCIES, formatDogeText, formatFiat, formatScaled, groupThousands, isFiat, pressKey, tagDigits, type Currency, type FiatCurrency } from './money.js';
 import { qrSvg } from './qr.js';
 import { RATE_OLD_MS, RateFeed, type FetchFn } from './rate.js';
-import { isOpen, startOfDay, STATUS_LABEL, transition, type Sale, type SaleEvent } from './sale.js';
+import { expiresAt, isOpen, saleState, startOfDay, transition, type Sale, type SaleEvent, type SaleLine } from './sale.js';
 import { looksSecret } from './secrets.js';
-import { communityFor, netLabel, validateServerUrl } from './servers.js';
-import { publicServiceRow, renderCommunityRows } from '../shared/server-ui.js';
-import { budgetLine, isPublicService, makePublicService, PUBLIC_SERVICE_URL, type PublicServiceTestHooks } from '../shared/public-service.js';
-import { rateControls } from '../shared/rate-ui.js';
+import { netLabel } from './servers.js';
+import { isPublicService, makePublicService, type PublicServiceTestHooks } from '../shared/public-service.js';
+import type { StorageLike } from '../shared/storage.js';
 import { Store } from './store.js';
-import { dogeTotalText, fiatTotalText, totalsSince, type Totals } from './totals.js';
 import { buildPaymentLink } from './uri.js';
+import { addCustom, addItem, DEMO_ITEMS, emptyCart, itemCount, lineTotal, moneyText, setQty, subtotalOf, tipFromPercent, TIP_PERCENTS, totalsOf, parsePrice, type Cart, type CartTotals, type QuickItem } from './cart.js';
+import { checkNowAt, DEMO_PLAN, FREE_PLAN, HOUR_MS, nextCheckAt, PollLedger, SERVER_PLAN, stillChecking, type PollPlan } from './poll-plan.js';
+import { dayReport, fiatText } from './history.js';
+import { PinLock } from './pin.js';
+import { Installer, isIos, isStandalone, WakeLock } from './pwa.js';
+import { openSettings, openItems } from './ui-settings.js';
+import { renderToday, openDetails } from './ui-today.js';
+import { askPin } from './ui-pin.js';
+import { openReceipt } from './ui-print.js';
 
 export interface AppDeps {
   root: HTMLElement;
@@ -37,100 +30,171 @@ export interface AppDeps {
   fetchFn: FetchFn;
   makeSource?: (url: string) => Source;
   now?: () => number;
-  /** Poll interval in ms for a real server. */
-  pollMs?: number;
-  /** Poll interval in ms with the free public service (default 60000: one open sale fits its hourly allowance). */
-  freePollMs?: number;
+  /** Schedules (tests may shorten them). */
+  plans?: { free?: PollPlan; server?: PollPlan; demo?: PollPlan };
   /** Tests: where the free public service is (a local fake). */
   publicHooks?: PublicServiceTestHooks;
   /** Storage for the free service's request budget (shared by every DogeJS page). Default: localStorage. */
-  budgetStorage?: import('../shared/storage.js').StorageLike | null;
-  /** Where the counter sign is drawn (a sibling of the app). */
-  signRoot?: HTMLElement;
+  budgetStorage?: StorageLike | null;
+  /** Where receipts, day summaries and the counter sign are drawn for printing. */
+  printRoot?: HTMLElement;
   /** Called when the theme changes, so the page can restyle itself. */
   onTheme?: (t: 'light' | 'dark') => void;
-  /** Called when the app switches between setup and the till (the page head can shrink). */
-  onMode?: (mode: 'setup' | 'till') => void;
   print?: () => void;
-  download?: (name: string, text: string) => void;
+  download?: (name: string, text: string, type?: string) => void;
+  /** Web Share; resolves false when not available or refused. */
+  share?: (text: string, title: string) => Promise<boolean>;
+  installer?: Installer;
+  wake?: WakeLock;
+  /** Whether the browser is online (default navigator.onLine). */
+  online?: () => boolean;
+  /** Base path of site images (default '../../images/'). */
+  images?: string;
 }
 
-interface Rate {
+export interface Rate {
   priceE8: string;
   source: string;
   time?: number;
   manual: boolean;
 }
 
-type View = 'setup' | 'till' | 'sales';
+export type View = 'setup' | 'till' | 'today';
 
-const NET_NAME = { mainnet: 'Main network', testnet: 'Test network' } as const;
+/** A charge waiting for the customer to choose a tip. */
+interface PendingCharge {
+  currency: Currency;
+  lines: SaleLine[];
+  subtotal: bigint;
+  note: string;
+}
 
-function hhmm(t: number): string {
+export function hhmm(t: number): string {
   return new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
-function fullTime(t: number): string {
+export function fullTime(t: number): string {
   return new Date(t).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
 }
-function shortTx(txid: string): string {
+export function dayName(t: number): string {
+  return new Date(t).toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+}
+export function shortTx(txid: string): string {
   return txid.slice(0, 8) + '…' + txid.slice(-6);
+}
+
+const ICON = {
+  settings: '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z" fill="none" stroke="currentColor" stroke-width="2"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>',
+  today: '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
+  back: '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  del: '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M9 5h11a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H9l-6-7 6-7Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M12 9l6 6M18 9l-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
+  customer: '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3" y="4" width="18" height="13" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M8 21h8M12 17v4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
+  lock: '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 11h12v9H6zM8.5 11V8a3.5 3.5 0 0 1 7 0v3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  share: '<svg viewBox="0 0 50 50" aria-hidden="true" focusable="false"><path d="M25 6v26M16 15l9-9 9 9" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M17 21h-6v23h28V21h-6" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linejoin="round"/></svg>',
+  check: '<svg viewBox="0 0 52 52" aria-hidden="true" focusable="false"><circle class="c" cx="26" cy="26" r="24"/><path class="t" d="M14 27l8 8 16-17"/></svg>',
+};
+export function icon(name: keyof typeof ICON, cls = 'sh-ic'): HTMLElement {
+  const s = el('span', { class: cls, 'aria-hidden': 'true' });
+  s.innerHTML = ICON[name];
+  return s;
 }
 
 export class ShopApp {
   cfg: Config;
-  private sales: Sale[];
-  private demoSales: Sale[] = [];
-  private demo: { source: DemoSource; saved: Config; timers: number[] } | null = null;
-  private view: View = 'setup';
-  private entry = '';
-  private note = '';
-  private activeId: string | null = null;
-  private feed: RateFeed;
+  sales: Sale[];
+  items: QuickItem[];
+  demoSales: Sale[] = [];
+  demo: { source: DemoSource; saved: Config; timers: number[] } | null = null;
+  view: View = 'setup';
+  cart: Cart;
+  entry = '';
+  note = '';
+  activeId: string | null = null;
+  /** The customer-facing screen is showing. */
+  customer = false;
+  pending: PendingCharge | null = null;
+  padTab: 'keys' | 'items' = 'keys';
+  todayDay: number;
+  readonly feed: RateFeed;
+  readonly now: () => number;
+  readonly lock: PinLock;
+  readonly installer: Installer;
+  readonly wake: WakeLock;
+  readonly online: () => boolean;
+  readonly ledger: PollLedger;
+  readonly images: string;
+
   private source: Source | null = null;
   private sourceKey = '';
   private verified = '';
-  private server: { state: 'none' | 'ok' | 'bad'; message: string } = { state: 'none', message: '' };
-  private now: () => number;
+  server: { state: 'none' | 'ok' | 'bad' | 'paused'; message: string } = { state: 'none', message: '' };
   private timer = 0;
   private rateTimer = 0;
-  private showAll = false;
   private lastUnit: Currency = 'DOGE';
   private cancelArmed = 0;
-  private installPrompt: { prompt(): Promise<unknown> } | null = null;
-  private fullscreenOk = typeof document !== 'undefined' && !!document.documentElement.requestFullscreen;
+  private polling = false;
+  private lastCheckAt = 0;
+  private lastManualAt = 0;
+  private checked = new Set<string>();
+  private baseline = new Map<string, Set<string>>();
+  private wasOnline = true;
 
-  private app: HTMLElement;
+  readonly app: HTMLElement;
   private live: HTMLElement;
-  private storeNote: HTMLElement;
-  private settings = makeModal('sh-settings', 'Settings', true);
-  private details = makeModal('sh-details', 'Sale');
-  private confirm = makeModal('sh-confirm', 'Clear the sales list?');
-  private hostBody: HTMLElement;
+  private notices: HTMLElement;
+  readonly hostBody: HTMLElement;
+  private custHost: HTMLElement;
+  readonly modals: { settings: Modal; details: Modal; confirm: Modal; cart: Modal; receipt: Modal; pin: Modal; items: Modal; install: Modal; day: Modal };
 
-  constructor(private readonly deps: AppDeps) {
+  constructor(readonly deps: AppDeps) {
     this.now = deps.now ?? Date.now;
     this.cfg = deps.store.loadConfig();
     this.sales = deps.store.loadSales();
+    this.items = deps.store.loadItems();
     this.feed = new RateFeed(deps.fetchFn, this.now);
     this.feed.seed(deps.store.loadRates() as never);
-    this.app = el('div', { class: 'sh-app', 'data-theme': this.cfg.theme });
+    this.lock = new PinLock(this.now);
+    this.installer = deps.installer ?? new Installer(() => this.refreshChrome());
+    this.wake = deps.wake ?? new WakeLock();
+    this.online = deps.online ?? (() => typeof navigator === 'undefined' || navigator.onLine !== false);
+    this.ledger = new PollLedger(deps.store.ledgerStore(), this.now);
+    this.images = deps.images ?? '../../images/';
+    this.todayDay = startOfDay(this.now());
+    this.cart = emptyCart(this.cfg.currency);
+    this.modals = {
+      settings: makeModal('sh-settings', 'Settings', true),
+      details: makeModal('sh-details', 'Sale'),
+      confirm: makeModal('sh-confirm', 'Are you sure?'),
+      cart: makeModal('sh-cartsheet', 'Current sale'),
+      receipt: makeModal('sh-receipt', 'Receipt'),
+      pin: makeModal('sh-pin', 'Staff PIN'),
+      items: makeModal('sh-items', 'Quick items', true),
+      install: makeModal('sh-installsheet', 'Add Shop to your Home Screen'),
+      day: makeModal('sh-day', 'Close the day'),
+    };
+    this.app = el('div', { class: 'sh-app', id: 'sh-app' });
     this.live = el('div', { class: 'ap-offscreen', role: 'status', 'aria-live': 'polite' });
-    this.storeNote = el('p', { class: 'ap-notice is-warn', hidden: true });
+    this.notices = el('div', { class: 'sh-notices' });
     this.hostBody = el('div', { class: 'sh-host' });
-    this.app.append(this.storeNote, this.hostBody, this.live, this.settings.dialog, this.details.dialog, this.confirm.dialog);
+    this.custHost = el('div', { class: 'sh-customer', id: 'sh-customer', hidden: true, role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Customer screen' });
+    this.app.append(this.notices, this.hostBody, this.custHost, this.live, ...Object.values(this.modals).map((m) => m.dialog));
     deps.root.append(this.app);
     this.view = this.cfg.address ? 'till' : 'setup';
     this.lastUnit = this.unit();
+    this.cart = emptyCart(this.lastUnit);
+    this.padTab = this.tillItems().length ? 'items' : 'keys';
+    this.wasOnline = this.online();
     this.render();
-    this.buildSign();
-    deps.onTheme?.(this.cfg.theme);
+    this.applyTheme();
     this.timer = window.setInterval(() => void this.tick(), 1000);
     this.rateTimer = window.setInterval(() => void this.refreshRate(), 60_000);
-    window.addEventListener('beforeinstallprompt', (e) => {
-      e.preventDefault();
-      this.installPrompt = e as unknown as { prompt(): Promise<unknown> };
-    });
-    document.addEventListener('fullscreenchange', () => this.render());
+    window.addEventListener('online', () => this.onOnline(true));
+    window.addEventListener('offline', () => this.onOnline(false));
+    document.addEventListener('keydown', (e) => this.onKey(e));
+    try {
+      window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => this.applyTheme());
+    } catch {
+      /* old browser */
+    }
     void this.refreshRate();
   }
 
@@ -138,37 +202,56 @@ export class ShopApp {
     clearInterval(this.timer);
     clearInterval(this.rateTimer);
     this.demo?.timers.forEach((t) => clearTimeout(t));
+    this.wake.set(false);
   }
 
   /* ---------- state helpers ---------- */
 
-  private allSales(): Sale[] {
+  allSales(): Sale[] {
     return this.demo ? this.demoSales : this.sales;
   }
-  private setSales(list: Sale[]): void {
+  setSales(list: Sale[]): void {
     if (this.demo) this.demoSales = list;
     else {
       this.sales = list;
       this.deps.store.saveSales(list);
-      this.updateStoreNote();
     }
+    this.updateNotices();
   }
-  private saveConfig(): void {
+  saveConfig(): void {
     if (this.demo) return;
     this.deps.store.saveConfig(this.cfg);
-    this.updateStoreNote();
+    this.updateNotices();
   }
-  private updateStoreNote(): void {
-    const bad = !this.deps.store.ok;
-    this.storeNote.hidden = !bad;
-    this.storeNote.textContent = bad ? 'This browser would not save your settings or sales, so they will be gone when you close this page. The till still works.' : '';
+  saveItems(items: QuickItem[]): void {
+    this.items = items;
+    if (!this.demo) this.deps.store.saveItems(items);
+    this.updateNotices();
   }
-  private announce(text: string): void {
+  announce(text: string): void {
     this.live.textContent = '';
     window.setTimeout(() => (this.live.textContent = text), 30);
   }
+  /** Runs `fn` when no PIN is set or the right PIN is entered. */
+  guard(reason: string, fn: () => void, opener?: Element | null): void {
+    if (this.lock.isOpen(this.cfg.pin)) return fn();
+    askPin(this, reason, fn, opener ?? null);
+  }
+  theme(): 'light' | 'dark' {
+    if (this.cfg.theme !== 'auto') return this.cfg.theme;
+    try {
+      return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    } catch {
+      return 'light';
+    }
+  }
+  applyTheme(): void {
+    const t = this.theme();
+    this.app.dataset.theme = t;
+    this.deps.onTheme?.(t);
+  }
 
-  private currentRate(): Rate | null {
+  currentRate(): Rate | null {
     if (this.demo) return { priceE8: DEMO_RATE_E8, source: DEMO_RATE_SOURCE, manual: false };
     const c = this.cfg.currency;
     if (!isFiat(c)) return null;
@@ -180,32 +263,40 @@ export class ShopApp {
     r.time = q.sourceTime ?? q.fetchedAt;
     return r;
   }
-  /** What the keypad is typing: the shop currency when a rate is known, otherwise DOGE. */
-  private unit(): Currency {
+  /** What the till sells in: the shop currency when a rate is known, otherwise DOGE. */
+  unit(): Currency {
     const c = this.cfg.currency;
     if (!isFiat(c)) return 'DOGE';
     return this.currentRate() ? c : 'DOGE';
   }
+  /** Quick items usable now (priced in the till's unit). */
+  tillItems(): QuickItem[] {
+    const u = this.unit();
+    return this.items.filter((i) => i.currency === u);
+  }
 
-  private async refreshRate(): Promise<void> {
-    if (this.demo || !isFiat(this.cfg.currency) || document.hidden) return;
+  async refreshRate(): Promise<void> {
+    if (this.demo || !isFiat(this.cfg.currency) || document.hidden || !this.online()) return;
     const ok = await this.feed.refresh();
     if (ok) this.deps.store.saveRates(this.feed.all());
     this.afterRate();
   }
-  private afterRate(): void {
+  afterRate(): void {
     const u = this.unit();
     if (u !== this.lastUnit) {
       this.lastUnit = u;
       this.entry = '';
+      this.cart = emptyCart(u);
     }
     if (this.view === 'till') this.updateTill();
     this.updateSettingsRate?.();
   }
-  private updateSettingsRate?: () => void;
+  updateSettingsRate?: () => void;
+
+  /* ---------- payment detection ---------- */
 
   private publicBackend: ReturnType<typeof makePublicService> | undefined;
-  private publicSource(): ReturnType<typeof makePublicService> {
+  publicSource(): ReturnType<typeof makePublicService> {
     if (!this.publicBackend) {
       let storage = this.deps.budgetStorage;
       if (storage === undefined) {
@@ -215,15 +306,20 @@ export class ShopApp {
           storage = null;
         }
       }
-      this.publicBackend = makePublicService(storage, this.deps.publicHooks);
+      // 10 s cache: checks 15 s apart always ask the service again; a double tap shares one request.
+      this.publicBackend = makePublicService(storage, this.deps.publicHooks, { cacheMs: 10_000 });
     }
     return this.publicBackend;
   }
-  private makeSourceFor(url: string, timeoutMs: number): Source {
+  makeSourceFor(url: string, timeoutMs: number): Source {
     if (isPublicService(url)) return this.publicSource() as unknown as Source;
     return this.deps.makeSource ? this.deps.makeSource(url) : new EsploraLiteBackend({ baseUrl: url, timeoutMs });
   }
-
+  resetSource(): void {
+    this.source = null;
+    this.sourceKey = '';
+    this.verified = '';
+  }
   private source_(): Source | null {
     if (this.demo) return this.demo.source;
     if (!this.cfg.server) return null;
@@ -238,47 +334,115 @@ export class ShopApp {
     this.verified = '';
     return this.source;
   }
+  usesFree(): boolean {
+    return !this.demo && isPublicService(this.cfg.server);
+  }
+  plan(): PollPlan {
+    if (this.demo) return this.deps.plans?.demo ?? DEMO_PLAN;
+    return this.usesFree() ? this.deps.plans?.free ?? FREE_PLAN : this.deps.plans?.server ?? SERVER_PLAN;
+  }
+  private freeUsed(): number {
+    try {
+      return this.publicSource().budget().blockcypher.windows.find((w) => w.label === 'hour')?.used ?? 0;
+    } catch {
+      return 0;
+    }
+  }
+  /** Checks left this hour for the till's own count (free service only). */
+  checksLeft(): number | null {
+    if (!this.usesFree()) return null;
+    const p = this.plan();
+    return Math.max(0, (p.hourCap ?? 0) - this.ledger.used(HOUR_MS, this.now()));
+  }
 
-  private polling = false;
-  private lastPoll = 0;
+  /** Expires waiting sales whose time ran out (no request needed). */
+  private expireLocal(): void {
+    const t = this.now();
+    const ups = this.allSales().filter((s) => isOpen(s) && !s.txid && t >= expiresAt(s)).map((s) => ({ saleId: s.id, event: { type: 'expire' } as SaleEvent }));
+    if (ups.length) this.applyUpdates(ups);
+  }
 
   private async tick(): Promise<void> {
-    const sales = this.allSales();
-    if (this.polling || !sales.some(isOpen)) return;
-    const gap = this.demo ? 800 : isPublicService(this.cfg.server) ? this.deps.freePollMs ?? 60_000 : this.deps.pollMs ?? 5000;
-    if (this.now() - this.lastPoll < gap) return;
-    this.lastPoll = this.now();
+    this.expireLocal();
+    if (this.polling) return;
+    const src = this.demo ? this.demo.source : this.cfg.server ? 1 : null;
+    if (!src || !this.online()) return;
+    if (this.server.state === 'paused' && this.pausedUntil > this.now()) return;
+    const sales = this.allSales().filter((s) => s.network === this.cfg.network);
+    const due = nextCheckAt({ sales, lastCheckAt: this.lastCheckAt, checked: this.checked, now: this.now(), plan: this.plan(), ...(this.usesFree() ? { ledger: this.ledger } : {}), cost: sales.some((s) => isOpen(s) && s.txid) ? 2 : 1 });
+    if (due === null || due > this.now()) return;
+    await this.poll();
+  }
+  private pausedUntil = 0;
+
+  /** One round of checking. `include`: an expired sale to look for too (Check now). */
+  async poll(include?: string): Promise<void> {
+    if (this.polling) return;
     this.polling = true;
     try {
-      await this.poll();
+      await this.pollOnce(include);
     } finally {
       this.polling = false;
     }
   }
-
-  private async poll(): Promise<void> {
-    const sales = this.allSales();
+  private async pollOnce(include?: string): Promise<void> {
     const src = this.source_();
-    if (!src) {
-      this.applyUpdates(sales.filter((s) => isOpen(s) && this.now() - s.createdAt >= 24 * 3600_000).map((s) => ({ saleId: s.id, event: { type: 'expire' } as SaleEvent })));
-      return;
-    }
-    if (this.verified !== this.sourceKey && !this.demo) {
-      const c = await checkServer(src, this.cfg.network);
-      if (!c.ok) {
-        this.server = { state: 'bad', message: c.reason };
-        this.updateStatusLine();
-        return;
+    if (!src) return;
+    const free = this.usesFree();
+    const t0 = this.now();
+    this.lastCheckAt = t0;
+    const before = free ? this.freeUsed() : 0;
+    try {
+      if (this.verified !== this.sourceKey && !this.demo) {
+        const c = await checkServer(src, this.cfg.network);
+        if (!c.ok) {
+          this.setServer(/Paused/.test(c.reason) ? 'paused' : 'bad', c.reason);
+          return;
+        }
+        this.verified = this.sourceKey;
       }
-      this.verified = this.sourceKey;
+      const watched = this.allSales().filter((s) => (isOpen(s) && stillChecking(s, t0)) || s.id === include);
+      const res = await pollSales(src, this.allSales(), this.now(), this.cfg.network, { baseline: this.baseline, ...(include ? { include: new Set([include]) } : {}) });
+      for (const s of watched) this.checked.add(s.id);
+      if (res.error) this.setServer(/Paused/.test(res.error) ? 'paused' : 'bad', res.error);
+      else this.setServer('ok', '');
+      this.applyUpdates(res.updates);
+    } finally {
+      if (free) this.ledger.record(Math.max(1, this.freeUsed() - before), t0);
     }
-    const res = await pollSales(src, this.allSales(), this.now(), this.cfg.network);
-    this.server = res.error ? { state: 'bad', message: res.error } : { state: 'ok', message: '' };
-    this.applyUpdates(res.updates);
-    this.updateStatusLine();
+  }
+  private setServer(state: 'ok' | 'bad' | 'paused' | 'none', message: string): void {
+    if (state === 'paused') {
+      const b = this.usesFree() ? this.publicSource().budget().blockcypher : null;
+      this.pausedUntil = Math.max(this.now() + 60_000, b?.pausedUntil ?? 0, b?.nextAt ?? 0);
+    }
+    this.server = { state, message };
+    this.updateStatus();
   }
 
-  private applyUpdates(updates: { saleId: string; event: SaleEvent }[]): void {
+  /** "Check now": one check right away, within the allowance. */
+  async checkNow(saleId: string): Promise<void> {
+    const at = checkNowAt({ now: this.now(), lastManualAt: this.lastManualAt, plan: this.plan(), ...(this.usesFree() ? { ledger: this.ledger } : {}) });
+    if (!this.online()) return this.announce('Offline. Checking resumes when the connection is back.');
+    if (at > this.now()) {
+      const wait = at - this.now();
+      this.flashState(wait > 60_000 ? `Checked enough for now. Next check at ${hhmm(at)}.` : 'Checked a moment ago. Try again in a few seconds.');
+      return;
+    }
+    this.lastManualAt = this.now();
+    this.pausedUntil = 0;
+    this.flashState('Checking…');
+    await this.poll(saleId);
+    const s = this.allSales().find((x) => x.id === saleId);
+    if (s) this.flashState(this.server.state === 'ok' ? saleState(s).text : this.server.message);
+  }
+  private flashState(text: string): void {
+    const n = document.getElementById('sh-state-text');
+    if (n) n.textContent = text;
+    this.announce(text);
+  }
+
+  applyUpdates(updates: { saleId: string; event: SaleEvent }[]): void {
     if (updates.length === 0) return;
     let changed = false;
     const next = this.allSales().map((s) => {
@@ -291,32 +455,128 @@ export class ShopApp {
     const wasActive = this.activeSale();
     this.setSales(next);
     const now = this.activeSale();
-    if (now && wasActive && now.status !== wasActive.status) {
-      this.announce(now.status === 'paid' ? `Paid. ${this.amountText(now)}` : STATUS_LABEL[now.status]);
+    if (now && wasActive && (now.status !== wasActive.status || saleState(now).label !== saleState(wasActive).label)) {
+      const st = saleState(now);
+      this.announce(st.kind === 'paid' ? `Paid. ${this.amountText(now)}` : st.text);
     }
-    if (this.view === 'till') this.updateSide();
-    else if (this.view === 'sales') this.renderSalesView();
+    this.refreshSale();
   }
 
-  private activeSale(): Sale | null {
+  activeSale(): Sale | null {
     return this.activeId ? this.allSales().find((s) => s.id === this.activeId) ?? null : null;
   }
-  private amountText(s: Sale): string {
+  amountText(s: Sale): string {
     if (isFiat(s.currency) && s.fiatMinor !== undefined) return formatFiat(BigInt(s.fiatMinor), s.currency);
     return formatDogeText(BigInt(s.koinu), true) + ' DOGE';
+  }
+
+  /* ---------- online / offline ---------- */
+
+  private onOnline(on: boolean): void {
+    if (on === this.wasOnline) return;
+    this.wasOnline = on;
+    if (on) {
+      this.announce('Back online');
+      this.lastCheckAt = 0;
+      void this.refreshRate();
+    } else this.announce('Offline. The till still works: confirm payments in your wallet and tap Mark as paid.');
+    this.refreshChrome();
+  }
+
+  /** Redraws the bar and the sale screen after something outside the till changed (online, install). */
+  refreshChrome(): void {
+    const bar = this.hostBody.querySelector('.sh-bar');
+    if (bar && this.view !== 'setup') bar.replaceWith(this.bar());
+    this.updateNotices();
+    this.updateStatus();
+    if (this.view === 'till') this.refreshSale();
+    if (this.view === 'setup') this.render();
   }
 
   /* ---------- rendering ---------- */
 
   render(): void {
-    this.app.dataset.theme = this.cfg.theme;
     this.app.dataset.demo = this.demo ? '1' : '0';
+    this.app.dataset.view = this.view;
     clear(this.hostBody);
-    this.updateStoreNote();
-    this.deps.onMode?.(this.view === 'setup' ? 'setup' : 'till');
+    this.tillEls = null;
+    this.updateNotices();
     if (this.view === 'setup') this.renderSetup();
-    else if (this.view === 'sales') this.renderSalesView();
+    else if (this.view === 'today') renderToday(this);
     else this.renderTill();
+    this.renderCustomer();
+    this.wake.set(this.wantsWake());
+  }
+
+  private wantsWake(): boolean {
+    const a = this.activeSale();
+    return this.customer || !!this.pending || (!!a && a.status === 'waiting');
+  }
+
+  updateNotices(): void {
+    clear(this.notices);
+    if (!this.deps.store.ok && !this.demo) {
+      this.notices.append(el('p', { class: 'ap-notice is-warn', id: 'sh-store-note' }, 'This browser is not saving your settings or sales (private mode or storage full). The till still works until you close it.'));
+    }
+  }
+
+  /* --- top bar --- */
+
+  bar(): HTMLElement {
+    const left = el('div', { class: 'sh-brand' }, el('img', { class: 'sh-logo', src: this.images + 'coin-96.png', alt: '', width: '28', height: '28' }), el('span', { class: 'sh-shop', title: this.cfg.shopName || 'Shop' }, this.cfg.shopName || 'Shop'));
+    const pills = el('div', { class: 'sh-pills', id: 'sh-pills' });
+    const right = el('div', { class: 'sh-bar-btns' });
+    const inst = this.installer.kind();
+    if (inst && !this.deps.store.loadUi().installHidden) right.append(el('button', { type: 'button', class: 'sh-iconbtn sh-install', id: 'sh-install', onclick: (e) => this.install(e.currentTarget as Element) }, 'Install app'));
+    if (this.view === 'today') {
+      left.prepend(el('button', { type: 'button', class: 'sh-iconbtn sh-back', id: 'sh-back', 'aria-label': 'Back to the till', onclick: () => { this.view = 'till'; this.render(); } }, icon('back'), el('span', {}, 'Till')));
+    } else {
+      right.append(el('button', { type: 'button', class: 'sh-iconbtn', id: 'sh-sales', onclick: () => { this.view = 'today'; this.todayDay = startOfDay(this.now()); this.render(); } }, icon('today'), el('span', { class: 'sh-lbl' }, 'Today')));
+    }
+    right.append(el('button', { type: 'button', class: 'sh-iconbtn', id: 'sh-settings-btn', 'aria-label': 'Settings', onclick: (e) => this.openSettings(e.currentTarget as Element) }, icon('settings'), el('span', { class: 'sh-lbl' }, 'Settings')));
+    if (this.demo) right.append(el('button', { type: 'button', class: 'sh-iconbtn', id: 'sh-demo-exit', onclick: () => this.stopDemo() }, 'Exit demo'));
+    const bar = el('header', { class: 'sh-bar' }, left, pills, right);
+    window.setTimeout(() => this.updateStatus(), 0);
+    return bar;
+  }
+
+  /** The pills in the bar: Demo, Offline, and the payment-check state. */
+  updateStatus(): void {
+    const pills = document.getElementById('sh-pills');
+    if (pills) {
+      clear(pills);
+      if (this.demo) {
+        pills.append(el('span', { class: 'ap-demo sh-demo-pill' }, 'Demo'));
+        // Narrow screens: the Demo pill itself is the way out (there is no room for an Exit demo button).
+        pills.append(el('button', { type: 'button', class: 'sh-demo-x', id: 'sh-demo-x', 'aria-label': 'Exit demo', onclick: () => this.stopDemo() }, el('span', { class: 'ap-demo' }, 'Demo ✕')));
+      }
+      if (!this.online()) pills.append(el('span', { class: 'sh-pill is-off', id: 'sh-offline' }, 'Offline'));
+      else if (this.view !== 'setup') {
+        const [text, cls, title] = this.serverPill();
+        pills.append(el('span', { class: 'sh-pill ' + cls, id: 'sh-server', title }, text));
+      }
+    }
+    const a = this.activeSale();
+    const s = document.getElementById('sh-state-text');
+    if (s && a) s.textContent = this.stateLine(a);
+  }
+  private serverPill(): [string, string, string] {
+    if (this.demo) return ['Simulated checks', 'is-ok', 'Payments are simulated in the demo'];
+    if (!this.cfg.server) return ['You confirm payments', '', 'No server: check your wallet and tap Mark as paid'];
+    if (this.server.state === 'paused') return ['Checks paused', 'is-warn', this.server.message];
+    if (this.server.state === 'bad') return ['Server problem', 'is-bad', this.server.message];
+    return [this.usesFree() ? 'Free service' : 'Server', this.server.state === 'ok' ? 'is-ok' : '', this.usesFree() ? 'Payments are checked with the free public service' : 'Payments are checked with your server'];
+  }
+
+  /** The sentence under the QR: the sale's state, or why it cannot be checked. */
+  stateLine(s: Sale): string {
+    const st = saleState(s);
+    if (st.kind !== 'waiting' && st.kind !== 'expired') return st.text;
+    if (this.demo) return st.text;
+    if (!this.online()) return 'Offline: check your wallet, then tap Mark as paid.';
+    if (!this.cfg.server) return st.kind === 'expired' ? st.text : 'Check your wallet, then tap Mark as paid.';
+    if (this.server.state === 'paused' || this.server.state === 'bad') return this.server.message;
+    return st.text;
   }
 
   /* --- first run --- */
@@ -324,20 +584,32 @@ export class ShopApp {
   private renderSetup(): void {
     let addr = '';
     let cur: Currency = this.cfg.currency;
-    const state = el('p', { class: 'sh-help', id: 'sh-addr-state', role: 'status', 'aria-live': 'polite' }, 'Payments go straight to this address. We never ask for keys.');
-    const input = el('input', { type: 'text', id: 'sh-addr', class: 'sh-big', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', placeholder: 'D…', 'aria-describedby': 'sh-addr-state' });
-    const name = el('input', { type: 'text', id: 'sh-name', autocomplete: 'off', maxlength: '60', placeholder: 'Corner Cafe' });
-    const go = el('button', { type: 'button', class: 'sh-charge', id: 'sh-start', disabled: true }, 'Start taking payments');
+    const intro = 'Payments go straight to this address. Never a private key or recovery phrase.';
+    const state = el('p', { class: 'sh-help', id: 'sh-addr-state', role: 'status', 'aria-live': 'polite' }, intro);
+    const input = el('input', { type: 'text', id: 'sh-addr', class: 'sh-big', autocomplete: 'off', autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false', placeholder: 'D…', 'aria-describedby': 'sh-addr-state' });
+    const name = el('input', { type: 'text', id: 'sh-name', autocomplete: 'organization', maxlength: '60', placeholder: 'Corner Cafe' });
+    const go = el('button', { type: 'button', class: 'sh-charge', id: 'sh-start', disabled: true }, 'Open the till');
     const chips = el('div', { class: 'sh-chips', role: 'radiogroup', 'aria-label': 'Currency' });
     const cs: Currency[] = [...FIAT_CURRENCIES, 'DOGE'];
     const paint = () => {
-      for (const b of Array.from(chips.children)) b.setAttribute('aria-checked', String((b as HTMLElement).dataset.cur === cur));
+      for (const b of Array.from(chips.children)) {
+        const on = (b as HTMLElement).dataset.cur === cur;
+        b.setAttribute('aria-checked', String(on));
+        b.setAttribute('tabindex', on ? '0' : '-1');
+      }
     };
     for (const c of cs) {
-      chips.append(
-        el('button', { type: 'button', role: 'radio', class: 'sh-chip', 'data-cur': c, 'aria-checked': String(c === cur), onclick: () => { cur = c; paint(); } }, c === 'DOGE' ? 'DOGE only' : c),
-      );
+      chips.append(el('button', { type: 'button', role: 'radio', class: 'sh-chip', 'data-cur': c, 'aria-checked': String(c === cur), tabindex: c === cur ? '0' : '-1', onclick: () => { cur = c; paint(); } }, c === 'DOGE' ? 'DOGE only' : `${CURRENCY_SYMBOL[c as FiatCurrency]} ${c}`));
     }
+    chips.addEventListener('keydown', (e) => {
+      const i = cs.indexOf(cur);
+      const d = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : 0;
+      if (!d) return;
+      e.preventDefault();
+      cur = cs[(i + d + cs.length) % cs.length] as Currency;
+      paint();
+      (chips.querySelector(`[data-cur="${cur}"]`) as HTMLElement | null)?.focus();
+    });
     const setState = (text: string, kind: '' | 'ok' | 'bad') => {
       state.textContent = text;
       state.className = 'sh-help' + (kind ? ' is-' + kind : '');
@@ -351,7 +623,7 @@ export class ShopApp {
         setState('That looks like a private key or recovery phrase, so it was cleared. Paste your receiving address instead. It starts with D.', 'bad');
         return;
       }
-      if (!v) return setState('Payments go straight to this address. We never ask for keys.', '');
+      if (!v) return setState(intro, '');
       const net = addressNetwork(v);
       if (!net) return setState(addressHint(v), 'bad');
       addr = v;
@@ -364,260 +636,475 @@ export class ShopApp {
       this.saveConfig();
       this.view = 'till';
       this.lastUnit = this.unit();
+      this.cart = emptyCart(this.lastUnit);
       this.render();
-      this.buildSign();
       void this.refreshRate();
     };
     go.addEventListener('click', finish);
     input.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') finish();
     });
+    const inst = this.installer.kind();
     this.hostBody.append(
       el(
         'div',
-        { class: 'sh-setup' },
-        el('p', { class: 'sh-eyebrow' }, 'Set up'),
-        el('h2', { class: 'sh-h' }, 'Take Dogecoin at your counter'),
-        el('p', { class: 'sh-sub' }, 'Three answers, once. Saved in this browser only.'),
+        { class: 'sh-setup', id: 'sh-setup' },
+        el('img', { class: 'sh-setup-coin', src: this.images + 'coin-96.png', alt: '', width: '56', height: '56' }),
+        el('h1', { class: 'sh-h' }, 'Take Dogecoin at your counter'),
+        el('p', { class: 'sh-sub' }, 'Set up once. Everything stays in this browser.'),
         el('label', { for: 'sh-addr' }, 'Your Dogecoin address'),
         input,
         state,
-        el('p', { class: 'sh-label' }, 'Your currency'),
+        el('p', { class: 'sh-label', id: 'sh-cur-l' }, 'Prices in'),
         chips,
-        el('label', { for: 'sh-name' }, 'Shop name (optional)'),
+        el('label', { for: 'sh-name' }, 'Shop name ', el('span', { class: 'sh-opt' }, 'optional')),
         name,
         el('div', { class: 'sh-setup-go' }, go),
-        el('p', { class: 'sh-help' }, el('button', { type: 'button', class: 'ap-textbtn', id: 'sh-demo-in', onclick: () => this.startDemo() }, 'Or try the demo first')),
+        el('p', { class: 'sh-setup-alt' }, el('button', { type: 'button', class: 'ap-textbtn', id: 'sh-demo-in', onclick: () => this.startDemo() }, 'Try the demo'), ' ', el('span', {}, 'No address needed. Test network, nothing real.')),
+        inst ? el('p', { class: 'sh-setup-alt' }, el('button', { type: 'button', class: 'ap-textbtn', id: 'sh-install-setup', onclick: (e) => this.install(e.currentTarget as Element) }, 'Install the app'), ' ', el('span', {}, 'Opens full screen from your home screen.')) : null,
       ),
     );
-    setTimeout(() => input.focus(), 0);
+    if (!isIos() && window.matchMedia?.('(pointer: fine)').matches) setTimeout(() => input.focus(), 0);
   }
 
   /* --- the till --- */
 
-  private tillEls: {
+  tillEls: {
     amount: HTMLElement;
+    amountLabel: HTMLElement;
     conv: HTMLElement;
+    cartChip: HTMLElement;
     charge: HTMLButtonElement;
+    add: HTMLButtonElement;
     rateLine: HTMLElement;
     help: HTMLElement;
-    noteInput: HTMLInputElement;
     side: HTMLElement;
-    panes: HTMLElement;
-    status: HTMLElement;
-    serverChip: HTMLElement;
     pad: HTMLElement;
-    salesBtn: HTMLElement;
+    till: HTMLElement;
+    sale: HTMLElement;
+    summary: HTMLElement;
   } | null = null;
 
   private renderTill(): void {
-    this.tillEls = null;
-    const amount = el('div', { class: 'sh-amount', id: 'sh-amount', role: 'status', 'aria-live': 'off' });
+    const amount = el('div', { class: 'sh-amount', id: 'sh-amount' });
+    const amountLabel = el('span', { class: 'sh-amount-l', id: 'sh-amount-l' });
     const conv = el('div', { class: 'sh-conv', id: 'sh-conv' });
-    const help = el('p', { class: 'sh-help', id: 'sh-help', role: 'status', 'aria-live': 'polite' });
+    const cartChip = el('button', { type: 'button', class: 'sh-cartchip', id: 'sh-cartchip', hidden: true, onclick: (e) => this.openCartSheet(e.currentTarget as Element) });
+    const display = el('div', { class: 'sh-display', role: 'group', 'aria-label': 'Amount' }, el('div', { class: 'sh-display-top' }, amountLabel, cartChip), amount, conv);
+    const help = el('p', { class: 'sh-help sh-padhelp', id: 'sh-help', role: 'status', 'aria-live': 'polite' });
     const rateLine = el('p', { class: 'sh-rate', id: 'sh-rate' });
     const charge = el('button', { type: 'button', class: 'sh-charge', id: 'sh-charge', disabled: true, onclick: () => this.charge() }, 'Charge');
-    const noteInput = el('input', { type: 'text', id: 'sh-note', class: 'sh-noteinput', autocomplete: 'off', maxlength: '120', placeholder: 'Note (optional)', 'aria-label': 'Note for this sale' });
-    noteInput.value = this.note;
-    noteInput.addEventListener('input', () => (this.note = noteInput.value));
-    const keys = el('div', { class: 'sh-keys' });
-    const mk = (label: string, key: string, aria?: string) =>
-      el('button', { type: 'button', class: 'sh-key' + (key === 'back' ? ' is-aux' : ''), 'data-key': key, 'aria-label': aria ?? label, onclick: () => this.key(key) }, label);
-    for (const k of ['1', '2', '3', '4', '5', '6', '7', '8', '9']) keys.append(mk(k, k));
-    keys.append(mk('.', '.', 'Decimal point'), mk('0', '0'), mk('⌫', 'back', 'Delete'));
-    const pad = el('div', { class: 'sh-pad', role: 'group', 'aria-label': 'Sale amount' }, el('div', { class: 'sh-display' }, amount, conv), keys, noteInput, help, charge, rateLine);
+    const add = el('button', { type: 'button', class: 'sh-btn sh-addbtn', id: 'sh-add', hidden: true, onclick: () => this.addEntry() }, '+ Add');
 
-    const side = el('div', { class: 'sh-side', role: 'group', 'aria-label': 'Customer screen' });
-    const panes = el('div', { class: 'sh-panes' }, pad, side);
-
-    const serverChip = el('span', { class: 'sh-chipinfo', id: 'sh-server' });
-    const nSales = this.allSales().filter((s) => s.createdAt >= startOfDay(this.now())).length;
-    const salesBtn = el('button', { type: 'button', class: 'sh-iconbtn', id: 'sh-sales', onclick: () => { this.view = 'sales'; this.render(); } }, nSales ? `Sales (${nSales})` : 'Sales');
-    const bar = el(
-      'div',
-      { class: 'sh-bar' },
-      el('div', { class: 'sh-brand' }, el('span', { class: 'sh-shop' }, this.cfg.shopName || 'Till'), this.demo ? el('span', { class: 'ap-demo' }, 'Demo') : null, serverChip),
-      el(
-        'div',
-        { class: 'sh-bar-btns' },
-        salesBtn,
-        el('button', { type: 'button', class: 'sh-iconbtn', id: 'sh-settings-btn', onclick: (e) => this.openSettings(e.currentTarget as Element) }, 'Settings'),
-        this.fullscreenOk ? el('button', { type: 'button', class: 'sh-iconbtn', id: 'sh-fs', onclick: () => this.toggleFullscreen() }, document.fullscreenElement ? 'Exit full screen' : 'Full screen') : null,
-        this.demo ? el('button', { type: 'button', class: 'sh-iconbtn', id: 'sh-demo-exit', onclick: () => this.stopDemo() }, 'Exit demo') : null,
-      ),
-    );
-    this.hostBody.append(bar, panes);
-    const status = el('span');
-    this.tillEls = { amount, conv, charge, rateLine, help, noteInput, side, panes, status, serverChip, pad, salesBtn };
-    this.updateTill();
-    this.updateSide();
-    this.updateStatusLine();
+    const tabs = el('div', { class: 'sh-tabs', role: 'tablist', 'aria-label': 'Enter the sale' });
+    const mkTab = (id: 'keys' | 'items', label: string) => {
+      const b = el('button', { type: 'button', role: 'tab', class: 'sh-tab', id: 'sh-tab-' + id, 'aria-selected': String(this.padTab === id), 'aria-controls': 'sh-padbody', tabindex: this.padTab === id ? '0' : '-1', onclick: () => { this.padTab = id; this.renderPad(); } }, label);
+      b.addEventListener('keydown', (e) => {
+        if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+          this.padTab = this.padTab === 'keys' ? 'items' : 'keys';
+          this.renderPad();
+          document.getElementById('sh-tab-' + this.padTab)?.focus();
+        }
+      });
+      return b;
+    };
+    tabs.append(mkTab('keys', 'Keypad'), mkTab('items', 'Items'));
+    const pad = el('div', { class: 'sh-padbody', id: 'sh-padbody', role: 'tabpanel' });
+    const side = el('section', { class: 'sh-side', id: 'sh-side', 'aria-label': 'Current sale' });
+    const chargebar = el('div', { class: 'sh-chargebar' }, help, el('div', { class: 'sh-chargerow' }, add, charge), rateLine);
+    const sale = el('section', { class: 'sh-salepane', id: 'sh-salepane', 'aria-label': 'Sale', hidden: true });
+    const summary = el('section', { class: 'sh-salesum', id: 'sh-salesum', 'aria-label': 'This sale', hidden: true });
+    const till = el('div', { class: 'sh-till', id: 'sh-till' }, display, tabs, pad, side, chargebar, summary, sale);
+    this.hostBody.append(this.bar(), till);
+    this.tillEls = { amount, amountLabel, conv, cartChip, charge, add, rateLine, help, side, pad, till, sale, summary };
+    this.renderPad();
+    this.refreshSale();
   }
 
-  private toggleFullscreen(): void {
-    try {
-      if (document.fullscreenElement) void document.exitFullscreen();
-      else void this.app.requestFullscreen();
-    } catch {
-      /* not available */
+  renderPad(): void {
+    const t = this.tillEls;
+    if (!t) return;
+    for (const id of ['keys', 'items'] as const) {
+      const b = document.getElementById('sh-tab-' + id);
+      b?.setAttribute('aria-selected', String(this.padTab === id));
+      b?.setAttribute('tabindex', this.padTab === id ? '0' : '-1');
     }
+    t.pad.setAttribute('aria-labelledby', 'sh-tab-' + this.padTab);
+    clear(t.pad);
+    const items = this.tillItems();
+    t.pad.className = 'sh-padbody show-' + this.padTab + (items.length ? ' has-items' : ' no-items');
+    // Quick items (phones: under the Items tab; tall tablets: above the keypad)
+    const ib = el('div', { class: 'sh-itemsblock' });
+    const edit = (label: string, id: string, cls: string) => el('button', { type: 'button', class: cls, id, onclick: (e) => this.guard('Enter the staff PIN to edit quick items.', () => openItems(this), e.currentTarget as Element) }, label);
+    if (items.length === 0) {
+      const other = this.items.length > 0;
+      ib.append(
+        el(
+          'div',
+          { class: 'sh-noitems' },
+          el('p', {}, other ? `Your quick items are priced in another currency than the till (${this.unit()}).` : 'Add the things you sell once, then tap them to build a sale.'),
+          edit(other ? 'Edit quick items' : 'Add quick items', 'sh-items-add', 'sh-btn'),
+        ),
+      );
+    } else {
+      const grid = el('div', { class: 'sh-items' });
+      for (const it of items) {
+        const inCart = this.cart.lines.find((l) => l.itemId === it.id)?.qty ?? 0;
+        grid.append(
+          el(
+            'button',
+            { type: 'button', class: 'sh-item' + (it.colour ? ' c-' + it.colour : ''), 'data-item': it.id, 'aria-label': `${it.name}, ${moneyText(BigInt(it.price), it.currency)}${inCart ? `, ${inCart} in the sale` : ''}`, onclick: () => this.tapItem(it) },
+            el('span', { class: 'sh-item-n' }, it.name),
+            el('span', { class: 'sh-item-p' }, moneyText(BigInt(it.price), it.currency)),
+            inCart ? el('span', { class: 'sh-item-q', 'aria-hidden': 'true' }, String(inCart)) : null,
+          ),
+        );
+      }
+      ib.append(grid, el('p', { class: 'sh-items-edit' }, edit('Edit items', 'sh-items-edit', 'ap-textbtn')));
+    }
+    // Keypad
+    const keys = el('div', { class: 'sh-keys' });
+    const mk = (label: string | Node, key: string, aria?: string) =>
+      el('button', { type: 'button', class: 'sh-key' + (key === 'back' ? ' is-aux' : ''), 'data-key': key, 'aria-label': aria ?? (typeof label === 'string' ? label : key), onclick: () => this.key(key) }, label);
+    for (const k of ['1', '2', '3', '4', '5', '6', '7', '8', '9']) keys.append(mk(k, k));
+    keys.append(mk('.', '.', 'Decimal point'), mk('0', '0'), mk(icon('del'), 'back', 'Delete'));
+    t.pad.append(ib, el('div', { class: 'sh-keysblock' }, keys));
   }
 
   private key(k: string): void {
-    if (this.activeSale()) return;
-    const decimals = this.unit() === 'DOGE' ? 2 : 2;
-    this.entry = pressKey(this.entry, k, decimals);
+    if (this.activeSale() || this.pending) return;
+    const before = this.entry;
+    this.entry = pressKey(this.entry, k, 2);
+    if (before === this.entry && k !== 'back' && k !== 'clear') this.nudge();
     this.updateTill();
   }
+  private nudge(): void {
+    const a = this.tillEls?.amount;
+    if (!a || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+    a.classList.remove('is-nudge');
+    void a.offsetWidth;
+    a.classList.add('is-nudge');
+  }
+  private onKey(e: KeyboardEvent): void {
+    if (this.view !== 'till' || this.customer || e.metaKey || e.ctrlKey || e.altKey) return;
+    const tgt = e.target as HTMLElement | null;
+    if (tgt && (tgt.closest('input, textarea, select, dialog[open]') || document.querySelector('dialog[open]'))) return;
+    if (this.activeSale() || this.pending) return;
+    if (/^[0-9]$/.test(e.key)) this.key(e.key);
+    else if (e.key === '.' || e.key === ',') this.key('.');
+    else if (e.key === 'Backspace') this.key('back');
+    else if (e.key === 'Escape' && this.entry) {
+      this.entry = '';
+      this.updateTill();
+    } else if (e.key === 'Enter' && !(tgt && tgt.closest('button'))) this.charge();
+    else return;
+    e.preventDefault();
+  }
 
-  /** Updates the pad (amount, conversion, rate line, button). */
-  private updateTill(): void {
+  /** The typed amount in minor units of the till's unit, or null. */
+  private entryMinor(): bigint | null {
+    if (this.entry === '') return null;
+    return parsePrice(this.entry, this.unit());
+  }
+  private ensureCartUnit(): void {
+    const u = this.unit();
+    if (this.cart.currency !== u) this.cart = emptyCart(u);
+  }
+  addEntry(): void {
+    const m = this.entryMinor();
+    if (m === null) return;
+    this.ensureCartUnit();
+    this.cart = addCustom(this.cart, m, 'Amount');
+    this.entry = '';
+    this.updateTill();
+  }
+  tapItem(it: QuickItem): void {
+    if (this.activeSale() || this.pending) return;
+    this.ensureCartUnit();
+    if (this.entry) this.addEntry();
+    this.cart = addItem(this.cart, it);
+    this.updateTill();
+    this.renderPad();
+    const btn = this.tillEls?.pad.querySelector<HTMLElement>(`[data-item="${it.id}"]`);
+    btn?.focus({ preventScroll: true });
+    this.announce(`${it.name} added`);
+  }
+  setLineQty(key: string, qty: number): void {
+    this.cart = setQty(this.cart, key, qty);
+    this.updateTill();
+    if (this.padTab === 'items') this.renderPad();
+  }
+  clearSale(): void {
+    this.cart = emptyCart(this.unit());
+    this.entry = '';
+    this.note = '';
+    this.updateTill();
+    if (this.padTab === 'items') this.renderPad();
+  }
+
+  /** Lines of the cart plus what is typed (not yet added). */
+  private draftLines(): { lines: SaleLine[]; subtotal: bigint } {
+    const lines: SaleLine[] = this.cart.lines.map((l) => ({ name: l.name, qty: l.qty, unit: l.unit.toString() }));
+    const m = this.entryMinor();
+    if (m !== null) lines.push({ name: 'Amount', qty: 1, unit: m.toString() });
+    return { lines, subtotal: subtotalOf(lines.map((l) => ({ unit: BigInt(l.unit), qty: l.qty }))) };
+  }
+  private draftTotals(tip = 0n): CartTotals {
+    const { subtotal } = this.draftLines();
+    return totalsOf(subtotal, { bp: this.cfg.taxBp, included: this.cfg.taxIncluded }, tip);
+  }
+
+  /** Updates the pad (amount, conversion, side pane, Charge). */
+  updateTill(): void {
     const t = this.tillEls;
     if (!t) return;
     const unit = this.unit();
     const rate = this.currentRate();
     const fiat = isFiat(unit);
     const sym = fiat ? CURRENCY_SYMBOL[unit as FiatCurrency] : '';
-    const [w = '', f] = this.entry.split('.');
-    const shown = (w === '' ? '0' : groupThousands(w)) + (this.entry.includes('.') ? '.' + (f ?? '') : '');
+    const lines = this.cart.lines.length;
+    const typing = this.entry !== '';
+    const totals = this.draftTotals();
     clear(t.amount);
-    t.amount.className = 'sh-amount' + (this.entry === '' ? ' is-empty' : '');
+    let shown: string;
+    if (typing || lines === 0) {
+      const [w = '', f] = this.entry.split('.');
+      shown = (w === '' ? '0' : groupThousands(w)) + (this.entry.includes('.') ? '.' + (f ?? '') : '');
+      t.amountLabel.textContent = lines ? 'Add an amount' : 'Amount';
+    } else {
+      shown = fiat ? moneyText(totals.total, unit).slice(sym.length) : formatDogeText(totals.total);
+      t.amountLabel.textContent = 'Sale total';
+    }
+    t.amount.className = 'sh-amount' + (!typing && lines === 0 ? ' is-empty' : '') + (shown.length > 9 ? ' is-long' : '') + (shown.length > 13 ? ' is-xlong' : '');
     put(t.amount, fiat ? el('span', { class: 'sh-sym' }, sym) : null, el('span', { class: 'sh-num' }, shown), fiat ? null : el('span', { class: 'sh-unit' }, 'DOGE'));
-    t.amount.setAttribute('aria-label', `${fiat ? sym : ''}${shown}${fiat ? '' : ' DOGE'}`);
+    t.amount.setAttribute('aria-label', `${t.amountLabel.textContent}: ${fiat ? sym : ''}${shown}${fiat ? '' : ' DOGE'}`);
+    const n = itemCount(this.cart);
+    t.cartChip.hidden = n === 0;
+    t.cartChip.textContent = n ? `${n} ${n === 1 ? 'item' : 'items'} · ${moneyText(subtotalOf(this.cart.lines), this.cart.currency)}` : '';
+    t.cartChip.setAttribute('aria-label', n ? `Current sale: ${t.cartChip.textContent}. Show the sale` : '');
 
-    let ready = false;
+    // Conversion, help and Charge
     let helpText = '';
     clear(t.conv);
-    const probe = createSale({ config: this.cfg, currency: unit, entry: this.entry || '0', ...(rate && fiat ? { rate: { priceE8: rate.priceE8, source: rate.source } } : {}), note: '', existing: this.allSales(), now: this.now() });
-    if (this.entry !== '' && probe.ok) {
-      ready = true;
-      const base = BigInt(probe.sale.baseKoinu);
-      t.conv.append(fiat ? el('span', {}, '≈ ', el('b', {}, formatDogeText(base)), ' DOGE') : el('span', {}, 'Exact amount added at checkout'));
-    } else if (this.entry !== '' && !probe.ok && probe.reason !== 'Enter an amount.') {
-      helpText = probe.reason;
-      t.conv.append(' ');
-    } else {
-      t.conv.append(fiat ? '≈ 0 DOGE' : ' ');
-    }
+    const ready = totals.total > 0n;
+    let ok = ready;
+    if (ready) {
+      const probe = createSale({ config: this.cfg, currency: unit, entry: '', totals, ...(rate && fiat ? { rate: { priceE8: rate.priceE8, source: rate.source } } : {}), note: '', existing: [], now: this.now() });
+      if (probe.ok) t.conv.append(fiat ? el('span', {}, '≈ ', el('b', {}, formatDogeText(BigInt(probe.sale.baseKoinu))), ' DOGE') : el('span', {}, 'A few koinu are added to tell sales apart'));
+      else {
+        helpText = probe.reason;
+        ok = false;
+      }
+    } else if (fiat) t.conv.append('≈ 0 DOGE');
+    if (typing && this.entryMinor() === null && this.entry !== '0.' && !/^0\.?0?$/.test(this.entry)) helpText = helpText || 'Enter an amount.';
     t.help.textContent = helpText;
-    t.help.className = 'sh-help' + (helpText ? ' is-bad' : '');
-    t.charge.disabled = !ready || !!this.activeSale();
+    t.help.className = 'sh-help sh-padhelp' + (helpText ? ' is-bad' : '');
+    t.charge.disabled = !ok || !!this.activeSale() || !!this.pending;
+    clear(t.charge);
+    t.charge.append(ok ? `Charge ${moneyText(totals.total, unit)}` : 'Charge');
+    t.add.hidden = !(typing && this.entryMinor() !== null);
 
     // Rate line
     clear(t.rateLine);
-    if (this.demo) t.rateLine.append('Demo rate: 1 DOGE = ' + CURRENCY_SYMBOL.USD + formatScaled(BigInt(DEMO_RATE_E8), 8, 2));
+    if (this.demo) t.rateLine.append('Demo rate: 1 DOGE = $' + formatScaled(BigInt(DEMO_RATE_E8), 8, 2));
     else if (isFiat(this.cfg.currency) && rate) {
       const c = this.cfg.currency;
       const old = !rate.manual && rate.time !== undefined && this.now() - rate.time > RATE_OLD_MS;
       t.rateLine.append(
         `1 DOGE = ${CURRENCY_SYMBOL[c]}${formatScaled(BigInt(rate.priceE8), 8, 2)}`,
-        rate.manual ? ' · set by hand' : ` · ${rate.source}${rate.time ? ', ' + hhmm(rate.time) : ''}${old ? ' (old)' : ''}`,
-        ' · ',
-        el('button', { type: 'button', class: 'ap-textbtn', onclick: (e) => this.openSettings(e.currentTarget as Element) }, 'Change'),
+        rate.manual ? ' · set by hand' : ` · ${rate.source}${rate.time ? ' ' + hhmm(rate.time) : ''}`,
+        old ? el('span', { class: 'sh-old' }, ' (last known)') : '',
       );
     } else if (isFiat(this.cfg.currency)) {
-      t.rateLine.append('No exchange rate yet, so type the amount in DOGE. ', el('button', { type: 'button', class: 'ap-textbtn', onclick: (e) => this.openSettings(e.currentTarget as Element) }, 'Set a rate'));
+      t.rateLine.append(
+        el('span', { class: 'sh-old' }, 'No exchange rate yet, so the till is in DOGE. '),
+        el('button', { type: 'button', class: 'ap-textbtn', id: 'sh-setrate', onclick: (e) => this.openSettings(e.currentTarget as Element, 'sh-s-rate') }, 'Set a rate'),
+      );
     }
+    this.renderSide();
   }
 
-  private updateStatusLine(): void {
+  /** Right pane (tablet) / cart sheet (phone): the current sale, or today's summary. */
+  renderSide(): void {
     const t = this.tillEls;
     if (!t) return;
-    t.serverChip.className = 'sh-chipinfo';
-    let text = '';
-    if (this.demo) text = 'Simulated server';
-    else if (!this.cfg.server) text = 'No server: you confirm payments';
-    else if (this.server.state === 'bad') {
-      text = this.server.message || 'Server problem';
-      t.serverChip.classList.add('is-bad');
-    } else {
-      text = isPublicService(this.cfg.server) ? 'Free service connected' : 'Server connected';
-      if (this.server.state === 'ok') t.serverChip.classList.add('is-ok');
+    clear(t.side);
+    const has = this.cart.lines.length > 0 || this.entryMinor() !== null;
+    t.till.classList.toggle('has-cart', has);
+    if (!has) {
+      t.side.append(this.todayCard());
+      return;
     }
-    t.serverChip.textContent = text;
-    // The status text inside a waiting sale
-    const s = document.getElementById('sh-status-text');
-    const a = this.activeSale();
-    if (s && a) s.textContent = this.statusText(a);
+    t.side.append(this.cartView('side'));
+    if (this.modals.cart.dialog.open) {
+      clear(this.modals.cart.body);
+      this.modals.cart.body.append(this.cartView('sheet'));
+    }
   }
 
-  private statusText(s: Sale): string {
-    if (s.status === 'expired') return 'Expired';
-    if (s.txid) {
-      const need = s.needConfirmations;
-      return `Payment seen. Waiting for ${need === 1 ? '1 confirmation' : need + ' confirmations'} (${s.confirmations ?? 0} of ${need})`;
+  cartView(where: 'side' | 'sheet' | 'pending'): HTMLElement {
+    const unit = this.cart.currency;
+    const box = el('div', { class: 'sh-cart' });
+    if (where === 'side') {
+      box.append(el('div', { class: 'sh-cart-head' }, el('h2', { class: 'sh-eyebrow' }, 'Current sale'), el('button', { type: 'button', class: 'ap-textbtn', id: 'sh-clear-sale', onclick: () => this.clearSale() }, 'Clear')));
     }
-    return 'Waiting for payment';
+    const ul = el('ul', { class: 'sh-lines', 'aria-label': 'Items in this sale' });
+    for (const l of this.cart.lines) {
+      const minus = el('button', { type: 'button', class: 'sh-step', 'aria-label': `One less ${l.name}`, onclick: () => this.setLineQty(l.key, l.qty - 1) }, '−');
+      const plus = el('button', { type: 'button', class: 'sh-step', 'aria-label': `One more ${l.name}`, onclick: () => this.setLineQty(l.key, l.qty + 1) }, '+');
+      ul.append(
+        el(
+          'li',
+          { class: 'sh-line' },
+          el('span', { class: 'sh-line-n' }, el('b', {}, l.name), el('small', {}, l.qty > 1 ? `${l.qty} × ${moneyText(l.unit, unit)}` : moneyText(l.unit, unit))),
+          el('span', { class: 'sh-qty', role: 'group', 'aria-label': `Quantity of ${l.name}` }, minus, el('span', { class: 'sh-qty-n', 'aria-live': 'polite' }, String(l.qty)), plus),
+          el('span', { class: 'sh-line-t' }, moneyText(lineTotal(l), unit)),
+        ),
+      );
+    }
+    const m = this.entryMinor();
+    if (m !== null) ul.append(el('li', { class: 'sh-line is-typing' }, el('span', { class: 'sh-line-n' }, el('b', {}, 'Amount'), el('small', {}, 'being typed')), el('span'), el('span', { class: 'sh-line-t' }, moneyText(m, unit))));
+    box.append(ul);
+    const tot = this.draftTotals();
+    const rows = el('dl', { class: 'sh-sums' });
+    const row = (k: string, v: string, cls = '') => rows.append(el('div', { class: 'sh-sum' + cls }, el('dt', {}, k), el('dd', {}, v)));
+    if (tot.tax > 0n) {
+      row('Subtotal', moneyText(tot.subtotal, unit));
+      row(tot.taxIncluded ? 'Includes tax' : 'Tax', moneyText(tot.tax, unit));
+    }
+    row('Total', moneyText(tot.total, unit), ' is-total');
+    box.append(rows);
+    const note = el('input', { type: 'text', class: 'sh-noteinput', id: where === 'side' ? 'sh-note' : 'sh-note-sheet', autocomplete: 'off', maxlength: '120', placeholder: 'Note (optional), such as table 4', 'aria-label': 'Note for this sale' });
+    note.value = this.note;
+    note.addEventListener('input', () => (this.note = note.value));
+    box.append(note);
+    return box;
   }
 
-  /** The right-hand pane: today summary, customer QR, or the green check. */
-  private updateSide(): void {
+  private openCartSheet(opener: Element): void {
+    const m = this.modals.cart;
+    clear(m.body);
+    clear(m.foot);
+    m.body.append(this.cartView('sheet'));
+    m.foot.append(
+      el('button', { type: 'button', class: 'u-btn alt sm', onclick: () => { this.clearSale(); m.close(); } }, 'Clear sale'),
+      el('button', { type: 'button', class: 'u-btn sm', onclick: () => m.close() }, 'Done'),
+    );
+    m.open(opener);
+  }
+
+  private todayCard(): HTMLElement {
+    const r = dayReport(this.allSales(), this.now());
+    const card = el('div', { class: 'sh-today-card' }, el('h2', { class: 'sh-eyebrow' }, 'Today'));
+    const f = fiatText(r.fiat);
+    const big = f || (r.count ? formatDogeText(r.koinu) + ' DOGE' : isFiat(this.cfg.currency) ? formatFiat(0n, this.cfg.currency) : '0 DOGE');
+    card.append(el('p', { class: 'sh-bigtotal', id: 'sh-today-total' }, big), el('p', { class: 'sh-sub' }, `${r.count} ${r.count === 1 ? 'sale' : 'sales'}${f ? ' · ' + formatDogeText(r.koinu) + ' DOGE' : ''}`));
+    const recent = this.allSales().filter((s) => s.createdAt >= r.dayStart && s.status !== 'cancelled').slice(-4).reverse();
+    if (recent.length) {
+      const ul = el('ul', { class: 'sh-mini' });
+      for (const s of recent) ul.append(el('li', {}, el('button', { type: 'button', class: 'sh-row', onclick: (e) => openDetails(this, s.id, e.currentTarget as Element) }, ...this.rowContent(s))));
+      card.append(ul, el('p', { class: 'sh-more' }, el('button', { type: 'button', class: 'ap-textbtn', onclick: () => { this.view = 'today'; this.todayDay = startOfDay(this.now()); this.render(); } }, 'All of today')));
+    } else card.append(el('p', { class: 'sh-sub sh-empty' }, this.tillItems().length ? 'Tap items or type an amount, then Charge. The QR code for the customer appears here.' : 'Type an amount and tap Charge. The QR code for the customer appears here.'));
+    return card;
+  }
+
+  rowContent(s: Sale): Node[] {
+    const main = isFiat(s.currency) && s.fiatMinor !== undefined ? formatFiat(BigInt(s.fiatMinor), s.currency) : formatDogeText(BigInt(s.koinu)) + ' DOGE';
+    const what = s.lines && s.lines.length ? s.lines.map((l) => (l.qty > 1 ? `${l.qty} ${l.name}` : l.name)).join(', ') : '';
+    const sub = [isFiat(s.currency) ? formatDogeText(BigInt(s.koinu)) + ' DOGE' : '', what, s.note].filter(Boolean).join(' · ');
+    const st = saleState(s);
+    return [
+      el('span', { class: 'sh-row-time' }, hhmm(s.createdAt)),
+      el('span', { class: 'sh-row-main' }, el('b', {}, main), sub ? el('small', {}, sub) : null),
+      el('span', { class: 'sh-status-chip is-' + (s.refund ? 'refunded' : st.kind) }, s.refund ? 'Refunded' : st.label),
+    ];
+  }
+
+  /* --- the sale (staff side) --- */
+
+  /** Redraws whatever shows the active sale: the sale pane and the customer screen. */
+  refreshSale(): void {
     const t = this.tillEls;
-    if (!t) return;
     let a = this.activeSale();
     if (a && a.status === 'cancelled') {
       this.activeId = null;
       a = null;
     }
-    clear(t.side);
-    t.panes.className = 'sh-panes' + (a ? ' has-sale' : '');
-    t.pad.toggleAttribute('inert', !!a);
-    if (!a) {
-      t.side.append(this.todayCard());
+    if (t) {
+      const busy = !!a || !!this.pending;
+      t.till.classList.toggle('has-sale', busy);
+      t.sale.hidden = !busy;
+      for (const n of [t.pad, t.side]) n.toggleAttribute('inert', busy);
+      clear(t.sale);
+      clear(t.summary);
+      t.summary.hidden = !a;
+      if (a) t.summary.append(this.saleSummary(a));
+      if (a) t.sale.append(a.status === 'paid' || a.status === 'marked' ? this.paidPanel(a) : this.qrPanel(a));
+      else if (this.pending) t.sale.append(this.pendingPanel());
       this.updateTill();
-      return;
+      this.updateStatus();
+      if (busy) t.sale.querySelector<HTMLElement>('[data-autofocus]')?.focus({ preventScroll: true });
     }
-    if (a.status === 'paid' || a.status === 'marked') t.side.append(this.paidPanel(a));
-    else t.side.append(this.customerPanel(a));
-    this.updateTill();
-    this.updateStatusLine();
-    const focus = t.side.querySelector<HTMLElement>('[data-autofocus]');
-    focus?.focus({ preventScroll: true });
+    this.renderCustomer();
+    this.wake.set(this.wantsWake());
   }
 
-  private todayCard(): HTMLElement {
-    const sales = this.allSales();
-    const today = totalsSince(sales, startOfDay(this.now()));
-    const recent = sales.filter((s) => s.createdAt >= startOfDay(this.now())).slice(-4).reverse();
-    const card = el('div', { class: 'sh-today' }, el('p', { class: 'sh-eyebrow' }, 'Today'));
-    const fiat = fiatTotalText(today);
-    card.append(el('p', { class: 'sh-bigtotal' }, fiat || dogeTotalText(today)), el('p', { class: 'sh-sub' }, `${fiat ? dogeTotalText(today) + ' · ' : ''}${today.count} ${today.count === 1 ? 'sale' : 'sales'}`));
-    if (recent.length) {
-      const ul = el('ul', { class: 'sh-mini' });
-      for (const s of recent) ul.append(el('li', {}, el('button', { type: 'button', class: 'sh-row', onclick: (e) => this.openDetails(s.id, e.currentTarget as Element) }, ...this.rowContent(s))));
-      card.append(ul);
-    } else card.append(el('p', { class: 'sh-sub sh-empty' }, 'Type an amount and tap Charge. The customer screen with the QR code appears here.'));
-    return card;
+  /** The left pane during a sale on wide screens: what is being paid for. */
+  private saleSummary(s: Sale): HTMLElement {
+    const c = s.currency;
+    const box = el('div', { class: 'sh-sumbox' }, el('h2', { class: 'sh-eyebrow' }, 'This sale'));
+    const ul = el('ul', { class: 'sh-lines' });
+    for (const l of s.lines ?? []) ul.append(el('li', { class: 'sh-line is-ro' }, el('span', { class: 'sh-line-n' }, el('b', {}, l.name), el('small', {}, l.qty > 1 ? `${l.qty} × ${moneyText(BigInt(l.unit), c)}` : moneyText(BigInt(l.unit), c))), el('span', { class: 'sh-line-t' }, moneyText(BigInt(l.unit) * BigInt(l.qty), c))));
+    if (ul.childNodes.length) box.append(ul);
+    const rows = el('dl', { class: 'sh-sums' });
+    const row = (k: string, v: string, cls = '') => rows.append(el('div', { class: 'sh-sum' + cls }, el('dt', {}, k), el('dd', {}, v)));
+    if (s.subtotal !== undefined && (s.tax || s.tip)) row('Subtotal', moneyText(BigInt(s.subtotal), c));
+    if (s.tax) row(s.taxIncluded ? 'Includes tax' : 'Tax', moneyText(BigInt(s.tax), c));
+    if (s.tip) row('Tip', moneyText(BigInt(s.tip), c));
+    row('Total', this.amountText(s), ' is-total');
+    box.append(rows);
+    if (s.note) box.append(el('p', { class: 'sh-sub' }, 'Note: ' + s.note));
+    box.append(el('p', { class: 'sh-sub sh-sumhint' }, s.status === 'waiting' || s.status === 'expired' ? 'The keypad comes back when this sale is paid or cancelled.' : 'Tap New sale for the next customer.'));
+    return box;
   }
 
-  /** The big total: fiat totals, or a zero in the shop currency when nothing is sold yet. */
-  private headline(t: Totals): string {
-    const f = fiatTotalText(t);
-    if (f) return f;
-    return isFiat(this.cfg.currency) ? formatFiat(0n, this.cfg.currency) : '';
-  }
-
-  private doge8(s: Sale): HTMLElement {
+  doge8(s: Sale): HTMLElement {
     const text = formatScaled(BigInt(s.koinu), 8);
     const n = tagDigits(s.tag);
     const [w = '', f = ''] = text.split('.');
-    return el('span', { class: 'sh-dogeexact' }, groupThousands(w) + '.' + f.slice(0, f.length - n), el('mark', {}, f.slice(f.length - n)));
+    return el('span', { class: 'sh-dogeexact' }, groupThousands(w) + '.' + f.slice(0, f.length - n), el('mark', { title: 'These last digits identify this sale' }, f.slice(f.length - n)));
   }
 
-  private customerPanel(s: Sale): HTMLElement {
-    const link = buildPaymentLink({ address: s.address, koinu: BigInt(s.koinu), ...(this.cfg.shopName ? { label: this.cfg.shopName } : {}) });
-    const qrBox = el('div', { class: 'sh-qr ap-qr' });
-    qrBox.innerHTML = qrSvg(link, 'QR code to pay ' + this.amountText(s));
+  private amountBlock(s: Sale, cls = ''): HTMLElement[] {
     const fiat = isFiat(s.currency) && s.fiatMinor !== undefined;
-    const noServer = !this.demo && !this.cfg.server;
+    return [
+      el('p', { class: 'sh-cust-main' + (fiat ? '' : ' is-doge') + cls, id: cls ? undefined : 'sh-sale-amount' }, fiat ? formatFiat(BigInt(s.fiatMinor as string), s.currency as FiatCurrency) : el('span', {}, this.doge8(s), ' DOGE')),
+      fiat ? el('p', { class: 'sh-cust-doge' + cls }, this.doge8(s), ' DOGE') : el('span'),
+    ];
+  }
+  paymentLink(s: Sale): string {
+    return buildPaymentLink({ address: s.address, koinu: BigInt(s.koinu), ...(this.cfg.shopName ? { label: this.cfg.shopName } : {}) });
+  }
+  qrBox(s: Sale, cls: string): HTMLElement {
+    const box = el('div', { class: cls + ' ap-qr' });
+    box.innerHTML = qrSvg(this.paymentLink(s), 'QR code to pay ' + this.amountText(s));
+    return box;
+  }
+
+  private qrPanel(s: Sale): HTMLElement {
+    const st = saleState(s);
+    const manual = this.demo ? false : !this.cfg.server || !this.online() || this.server.state === 'paused' || this.server.state === 'bad';
+    const canCheck = !!this.cfg.server && !this.demo && this.online();
     const cancelBtn = el('button', { type: 'button', class: 'sh-btn ghost', id: 'sh-cancel' }, 'Cancel sale');
     cancelBtn.addEventListener('click', () => {
       if (this.cancelArmed && this.now() - this.cancelArmed < 4000) {
         this.cancelArmed = 0;
         this.applyUpdates([{ saleId: s.id, event: { type: 'cancel', at: this.now() } }]);
         this.activeId = null;
-        this.updateSide();
+        this.customer = false;
+        this.refreshSale();
         this.announce('Sale cancelled');
+        this.tillEls?.charge.focus({ preventScroll: true });
       } else {
         this.cancelArmed = this.now();
         cancelBtn.textContent = 'Tap again to cancel';
@@ -627,72 +1114,131 @@ export class ShopApp {
         }, 4000);
       }
     });
+    const mark = el('button', { type: 'button', class: 'sh-btn' + (manual || st.kind === 'expired' || st.kind === 'overpaid' ? ' primary' : ''), id: 'sh-mark', onclick: () => this.markPaid(s.id) }, 'Mark as paid');
+    const left = this.checksLeft();
     return el(
       'div',
-      { class: 'sh-cust' },
-      el('p', { class: 'sh-eyebrow' }, 'Scan to pay', this.demo ? el('span', { class: 'ap-demo' }, 'Demo') : null),
-      qrBox,
-      el('p', { class: 'sh-cust-main' + (fiat ? '' : ' is-doge') }, fiat ? formatFiat(BigInt(s.fiatMinor as string), s.currency as FiatCurrency) : el('span', {}, this.doge8(s), ' DOGE')),
-      fiat ? el('p', { class: 'sh-cust-doge' }, this.doge8(s), ' DOGE') : null,
-      el('p', { class: 'sh-tagline' }, 'Send the exact amount. The last digits identify this sale.'),
-      s.note ? el('p', { class: 'sh-cust-note' }, s.note) : null,
-      el('p', { class: 'sh-status', role: 'status', 'aria-live': 'polite' }, el('span', { class: 'sh-pulse', 'aria-hidden': 'true' }), el('span', { id: 'sh-status-text' }, this.statusText(s))),
-      noServer ? el('p', { class: 'sh-help' }, 'No server is connected. Check the payment in your wallet, then tap Mark as paid.') : null,
+      { class: 'sh-cust sh-qrpanel is-' + st.kind },
+      el('div', { class: 'sh-qrcol' }, this.qrBox(s, 'sh-qr')),
       el(
         'div',
-        { class: 'sh-actions' },
-        el('button', { type: 'button', class: 'sh-btn' + (noServer ? ' primary' : ''), id: 'sh-mark', onclick: () => { this.applyUpdates([{ saleId: s.id, event: { type: 'mark', at: this.now() } }]); } }, 'Mark as paid'),
-        cancelBtn,
-      ),
-      el(
-        'p',
-        { class: 'sh-addr' },
-        el('button', { type: 'button', class: 'ap-textbtn', id: 'sh-copy-link', onclick: (e) => void copyWithFlash(e.currentTarget as HTMLElement, link) }, 'Copy payment link'),
-        this.demo ? el('button', { type: 'button', class: 'ap-textbtn', id: 'sh-simulate', onclick: () => this.simulate(s) }, 'Simulate payment now') : null,
+        { class: 'sh-infocol' },
+        el('p', { class: 'sh-eyebrow' }, 'Scan to pay', this.demo ? el('span', { class: 'ap-demo' }, 'Demo') : null),
+        ...this.amountBlock(s),
+        el('p', { class: 'sh-tagline' }, 'Send the exact amount. The marked digits identify this sale.'),
+        s.note ? el('p', { class: 'sh-cust-note' }, s.note) : null,
+        el('p', { class: 'sh-status is-' + st.kind, role: 'status', 'aria-live': 'polite' }, el('span', { class: 'sh-pulse', 'aria-hidden': 'true' }), el('span', { id: 'sh-state-text' }, this.stateLine(s))),
+        el(
+          'div',
+          { class: 'sh-actions' },
+          el('button', { type: 'button', class: 'sh-btn', id: 'sh-custview', 'data-autofocus': '1', onclick: () => this.showCustomer(true) }, icon('customer'), 'Customer view'),
+          mark,
+          cancelBtn,
+        ),
+        el(
+          'p',
+          { class: 'sh-links' },
+          canCheck ? el('button', { type: 'button', class: 'ap-textbtn', id: 'sh-checknow', onclick: () => void this.checkNow(s.id) }, 'Check now') : null,
+          canCheck && left !== null ? el('span', { class: 'sh-left' }, `${left} checks left this hour`) : null,
+          el('button', { type: 'button', class: 'ap-textbtn', id: 'sh-copy-link', onclick: (e) => void copyWithFlash(e.currentTarget as HTMLElement, this.paymentLink(s)) }, 'Copy payment link'),
+          this.demo && !s.txid ? el('button', { type: 'button', class: 'ap-textbtn', id: 'sh-simulate', onclick: () => this.simulate(s) }, 'Simulate payment now') : null,
+        ),
       ),
     );
   }
 
+  markPaid(id: string): void {
+    this.applyUpdates([{ saleId: id, event: { type: 'mark', at: this.now(), ...(!this.online() || !this.cfg.server ? { offline: !this.online() } : {}) } }]);
+  }
+
   private paidPanel(s: Sale): HTMLElement {
-    const fiat = isFiat(s.currency) && s.fiatMinor !== undefined;
-    const check = el('div', { class: 'sh-check', 'aria-hidden': 'true' });
-    check.innerHTML = '<svg viewBox="0 0 52 52"><circle class="c" cx="26" cy="26" r="24"/><path class="t" d="M14 27l8 8 16-17"/></svg>';
+    const check = el('div', { class: 'sh-check' });
+    check.innerHTML = ICON.check;
     return el(
       'div',
       { class: 'sh-paid' },
       check,
-      el('h2', { class: 'sh-paid-title' }, s.status === 'marked' ? 'Marked paid' : 'Paid'),
-      el('p', { class: 'sh-cust-main' + (fiat ? '' : ' is-doge') }, fiat ? formatFiat(BigInt(s.fiatMinor as string), s.currency as FiatCurrency) : el('span', {}, this.doge8(s), ' DOGE')),
-      fiat ? el('p', { class: 'sh-cust-doge' }, this.doge8(s), ' DOGE') : null,
+      el('h2', { class: 'sh-paid-title', id: 'sh-paid-title' }, s.status === 'marked' ? 'Marked paid' : 'Paid'),
+      ...this.amountBlock(s),
       s.demo ? el('span', { class: 'ap-demo' }, 'Demo') : null,
       s.txid ? el('p', { class: 'sh-sub sh-mono' }, 'Transaction ' + shortTx(s.txid)) : null,
-      el('button', { type: 'button', class: 'sh-charge', id: 'sh-new', 'data-autofocus': '1', onclick: () => this.newSale() }, 'New sale'),
+      el(
+        'div',
+        { class: 'sh-actions sh-paid-actions' },
+        el('button', { type: 'button', class: 'sh-btn', id: 'sh-receipt', onclick: (e) => openReceipt(this, s.id, e.currentTarget as Element) }, 'Receipt'),
+        el('button', { type: 'button', class: 'sh-charge', id: 'sh-new', 'data-autofocus': '1', onclick: () => this.newSale() }, 'New sale'),
+      ),
     );
   }
 
-  private newSale(): void {
-    this.activeId = null;
-    this.entry = '';
-    this.note = '';
-    if (this.tillEls) this.tillEls.noteInput.value = '';
-    this.updateSide();
+  private pendingPanel(): HTMLElement {
+    return el(
+      'div',
+      { class: 'sh-cust sh-pending' },
+      el('p', { class: 'sh-eyebrow' }, 'Tip'),
+      el('p', { class: 'sh-sub' }, 'The customer screen is asking for a tip.'),
+      el(
+        'div',
+        { class: 'sh-actions' },
+        el('button', { type: 'button', class: 'sh-btn primary', id: 'sh-pending-show', 'data-autofocus': '1', onclick: () => this.showCustomer(true) }, 'Customer view'),
+        el('button', { type: 'button', class: 'sh-btn', id: 'sh-pending-skip', onclick: () => this.finishCharge(0n) }, 'No tip'),
+        el('button', { type: 'button', class: 'sh-btn ghost', onclick: () => { this.pending = null; this.refreshSale(); } }, 'Back'),
+      ),
+    );
   }
 
-  private charge(): void {
-    const unit = this.unit();
+  newSale(): void {
+    this.activeId = null;
+    this.customer = false;
+    this.entry = '';
+    this.note = '';
+    this.cart = emptyCart(this.unit());
+    this.refreshSale();
+    if (this.padTab === 'items') this.renderPad();
+    this.tillEls?.charge.focus({ preventScroll: true });
+  }
+
+  charge(): void {
+    if (this.activeSale() || this.pending) return;
+    const { lines, subtotal } = this.draftLines();
+    if (subtotal <= 0n) return;
+    if (this.cfg.tips) {
+      this.pending = { currency: this.unit(), lines, subtotal, note: this.note };
+      this.customer = true;
+      this.refreshSale();
+      return;
+    }
+    this.pending = { currency: this.unit(), lines, subtotal, note: this.note };
+    this.finishCharge(0n);
+  }
+
+  /** Makes the sale from the pending charge with the chosen tip. */
+  finishCharge(tip: bigint): void {
+    const p = this.pending;
+    if (!p) return;
+    const unit = p.currency;
     const rate = this.currentRate();
+    const totals = totalsOf(p.subtotal, { bp: this.cfg.taxBp, included: this.cfg.taxIncluded }, tip);
     const res = createSale({
       config: this.cfg,
       currency: unit,
-      entry: this.entry,
+      entry: '',
+      totals,
+      lines: p.lines,
+      taxBp: this.cfg.taxBp,
       ...(rate && isFiat(unit) ? { rate: { priceE8: rate.priceE8, source: rate.source, ...(rate.time !== undefined ? { time: rate.time } : {}) } } : {}),
-      note: this.note,
+      note: p.note,
       existing: this.allSales(),
       now: this.now(),
       ...(this.demo ? { demo: true } : {}),
     });
+    this.pending = null;
     if (!res.ok) {
-      if (this.tillEls) this.tillEls.help.textContent = res.reason;
+      this.refreshSale();
+      if (this.tillEls) {
+        this.tillEls.help.textContent = res.reason;
+        this.tillEls.help.className = 'sh-help sh-padhelp is-bad';
+      }
       return;
     }
     const sale = this.demo ? { ...res.sale, needConfirmations: 1 } : res.sale;
@@ -700,15 +1246,17 @@ export class ShopApp {
     this.activeId = sale.id;
     this.entry = '';
     this.note = '';
-    if (this.tillEls) this.tillEls.noteInput.value = '';
-    this.updateSide();
+    this.cart = emptyCart(this.unit());
+    this.lastCheckAt = 0;
+    this.refreshSale();
     if (this.demo) {
       const id = window.setTimeout(() => this.simulate(sale), 3500);
       this.demo.timers.push(id);
     }
+    if (this.cfg.server || this.demo) window.setTimeout(() => void this.tick(), 50);
   }
 
-  private simulate(sale: Sale): void {
+  simulate(sale: Sale): void {
     if (!this.demo) return;
     const cur = this.allSales().find((s) => s.id === sale.id);
     if (!cur || !isOpen(cur) || cur.txid) return;
@@ -716,20 +1264,138 @@ export class ShopApp {
     window.setTimeout(() => void this.tick(), 50);
   }
 
+  /* --- customer view --- */
+
+  showCustomer(on: boolean): void {
+    this.customer = on;
+    this.renderCustomer();
+    this.wake.set(this.wantsWake());
+    if (!on) this.refreshSale();
+  }
+
+  private renderCustomer(): void {
+    const h = this.custHost;
+    const a = this.activeSale();
+    const show = this.customer && (!!a || !!this.pending) && this.view === 'till';
+    h.hidden = !show;
+    this.app.classList.toggle('is-customer', show);
+    document.documentElement.classList.toggle('sh-cust-open', show);
+    clear(h);
+    if (!show) return;
+    const hold = this.holdButton();
+    const head = el('div', { class: 'sh-c-head' }, el('span', { class: 'sh-c-shop' }, this.cfg.shopName || 'Pay with Dogecoin'), this.demo ? el('span', { class: 'ap-demo' }, 'Demo') : null, hold);
+    let body: HTMLElement;
+    if (this.pending) body = this.tipView(this.pending);
+    else if (a && (a.status === 'paid' || a.status === 'marked')) {
+      const check = el('div', { class: 'sh-check is-big' });
+      check.innerHTML = ICON.check;
+      body = el('div', { class: 'sh-c-paid' }, check, el('h1', { class: 'sh-c-thanks', id: 'sh-c-thanks' }, 'Paid, thank you'), ...this.amountBlock(a, ' is-c'));
+    } else if (a && a.status === 'expired') {
+      body = el('div', { class: 'sh-c-paid' }, el('h1', { class: 'sh-c-thanks is-muted' }, 'This payment request has ended'), el('p', { class: 'sh-c-hint' }, 'Please ask at the counter.'));
+    } else if (a) {
+      const st = saleState(a);
+      body = el(
+        'div',
+        { class: 'sh-c-pay' },
+        el('div', { class: 'sh-c-qrcol' }, this.qrBox(a, 'sh-c-qr')),
+        el(
+          'div',
+          { class: 'sh-c-info' },
+          ...this.amountBlock(a, ' is-c'),
+          el('p', { class: 'sh-c-hint' }, 'Scan with your Dogecoin wallet'),
+          el('p', { class: 'sh-c-state is-' + st.kind, role: 'status', 'aria-live': 'polite' }, st.kind === 'waiting' ? 'Send the exact amount shown.' : st.text),
+        ),
+      );
+    } else body = el('div');
+    h.append(head, body);
+    if (!h.contains(document.activeElement)) (h.querySelector<HTMLElement>('[data-autofocus]') ?? h.querySelector<HTMLElement>('#sh-hold'))?.focus({ preventScroll: true });
+  }
+
+  private tipView(p: PendingCharge): HTMLElement {
+    const c = p.currency;
+    const box = el('div', { class: 'sh-c-tip' }, el('h1', { class: 'sh-c-thanks', id: 'sh-tip-title' }, 'Add a tip?'), el('p', { class: 'sh-c-hint' }, 'Your total is ' + moneyText(totalsOf(p.subtotal, { bp: this.cfg.taxBp, included: this.cfg.taxIncluded }).total, c)));
+    const grid = el('div', { class: 'sh-tipgrid', role: 'group', 'aria-labelledby': 'sh-tip-title' });
+    for (const pct of TIP_PERCENTS) {
+      const v = tipFromPercent(p.subtotal, pct);
+      grid.append(el('button', { type: 'button', class: 'sh-tipbtn', 'data-tip': String(pct), onclick: () => this.finishCharge(v) }, el('b', {}, pct + '%'), el('span', {}, moneyText(v, c))));
+    }
+    const custom = el('div', { class: 'sh-tipcustom', hidden: true });
+    const input = el('input', { type: 'text', inputmode: 'decimal', id: 'sh-tip-amount', autocomplete: 'off', placeholder: '0.00', 'aria-label': 'Tip amount' });
+    const err = el('p', { class: 'sh-help', role: 'status' });
+    const addTip = () => {
+      const v = parsePrice(input.value, c);
+      if (v === null) {
+        err.textContent = 'Enter an amount, such as 2.50.';
+        err.className = 'sh-help is-bad';
+        return;
+      }
+      this.finishCharge(v);
+    };
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') addTip();
+    });
+    custom.append(el('label', { for: 'sh-tip-amount' }, 'Tip amount'), el('div', { class: 'sh-tiprow' }, input, el('button', { type: 'button', class: 'sh-btn primary', id: 'sh-tip-add', onclick: addTip }, 'Add tip')), err);
+    // "Other": the choices step aside so the field sits high on the screen, above a phone's keyboard.
+    grid.append(el('button', { type: 'button', class: 'sh-tipbtn', id: 'sh-tip-custom', onclick: () => { custom.hidden = false; grid.hidden = true; box.classList.add('is-custom'); input.focus(); } }, el('b', {}, 'Other'), el('span', {}, 'amount')));
+    custom.append(el('button', { type: 'button', class: 'ap-textbtn sh-tipback', onclick: () => { custom.hidden = true; grid.hidden = false; box.classList.remove('is-custom'); } }, 'Back to the choices'));
+    box.append(grid, custom, el('button', { type: 'button', class: 'sh-btn sh-notip', id: 'sh-tip-none', 'data-autofocus': '1', onclick: () => this.finishCharge(0n) }, 'No tip'));
+    return box;
+  }
+
+  /** "Hold to return": the staff press and hold it; a tap does nothing, so customers stay on their screen. */
+  private holdButton(): HTMLElement {
+    const btn = el('button', { type: 'button', class: 'sh-hold', id: 'sh-hold', 'aria-label': 'Staff: press and hold to return to the till', 'aria-describedby': 'sh-hold-hint' }, icon('lock'), el('span', { class: 'sh-hold-l' }, 'Hold'), el('span', { class: 'sh-hold-ring', 'aria-hidden': 'true' }));
+    const hint = el('span', { class: 'ap-offscreen', id: 'sh-hold-hint' }, 'Keep pressing for one second.');
+    let timer = 0;
+    const start = (e?: Event) => {
+      e?.preventDefault();
+      if (timer) return;
+      btn.classList.add('is-holding');
+      timer = window.setTimeout(() => {
+        timer = 0;
+        btn.classList.remove('is-holding');
+        this.showCustomer(false);
+        document.getElementById('sh-custview')?.focus({ preventScroll: true });
+      }, 1000);
+    };
+    const stop = () => {
+      if (timer) clearTimeout(timer);
+      timer = 0;
+      btn.classList.remove('is-holding');
+    };
+    btn.addEventListener('pointerdown', start);
+    btn.addEventListener('pointerup', stop);
+    btn.addEventListener('pointerleave', stop);
+    btn.addEventListener('pointercancel', stop);
+    btn.addEventListener('contextmenu', (e) => e.preventDefault());
+    btn.addEventListener('keydown', (e) => {
+      if ((e.key === 'Enter' || e.key === ' ') && !e.repeat) start(e);
+      else if (e.key === 'Enter' || e.key === ' ') e.preventDefault();
+    });
+    btn.addEventListener('keyup', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') stop();
+    });
+    return el('span', { class: 'sh-hold-wrap' }, btn, hint);
+  }
+
   /* --- demo --- */
 
   startDemo(): void {
     if (this.demo) return;
     this.demo = { source: new DemoSource(this.now), saved: this.cfg, timers: [] };
-    this.demoSales = [];
-    this.cfg = { ...DEFAULT_CONFIG, address: DEMO_ADDRESS, network: DEMO_NETWORK, currency: 'USD', shopName: 'Demo Shop', confirmations: 1, theme: this.cfg.theme };
+    this.demoSales = demoHistory(this.now());
+    this.cfg = { ...DEFAULT_CONFIG, address: DEMO_ADDRESS, network: DEMO_NETWORK, currency: 'USD', shopName: 'Demo Cafe', confirmations: 1, theme: this.cfg.theme, paper: this.cfg.paper };
+    this.items = DEMO_ITEMS.slice();
     this.entry = '';
     this.note = '';
     this.activeId = null;
+    this.pending = null;
+    this.customer = false;
     this.view = 'till';
     this.lastUnit = 'USD';
+    this.cart = emptyCart('USD');
+    this.padTab = 'items';
     this.render();
-    this.buildSign();
     this.announce('Demo started');
   }
 
@@ -739,392 +1405,114 @@ export class ShopApp {
     this.cfg = this.demo.saved;
     this.demo = null;
     this.demoSales = [];
+    this.items = this.deps.store.loadItems();
     this.activeId = null;
+    this.pending = null;
+    this.customer = false;
     this.entry = '';
     this.view = this.cfg.address ? 'till' : 'setup';
     this.lastUnit = this.unit();
+    this.cart = emptyCart(this.lastUnit);
+    this.padTab = this.tillItems().length ? 'items' : 'keys';
     this.render();
-    this.buildSign();
   }
 
-  /* --- sales list --- */
+  /* --- install --- */
 
-  private rowContent(s: Sale): Node[] {
-    const main = isFiat(s.currency) && s.fiatMinor !== undefined ? formatFiat(BigInt(s.fiatMinor), s.currency) : formatDogeText(BigInt(s.koinu)) + ' DOGE';
-    const sub = [isFiat(s.currency) ? formatDogeText(BigInt(s.koinu)) + ' DOGE' : '', s.note].filter(Boolean).join(' · ');
-    return [
-      el('span', { class: 'sh-row-time' }, hhmm(s.createdAt)),
-      el('span', { class: 'sh-row-main' }, el('b', {}, main), sub ? el('small', {}, sub) : null),
-      el('span', { class: 'sh-status-chip is-' + s.status }, STATUS_LABEL[s.status]),
-    ];
-  }
-
-  private renderSalesView(): void {
-    clear(this.hostBody);
-    const all = this.allSales();
-    const dayStart = startOfDay(this.now());
-    const shown = (this.showAll ? all : all.filter((s) => s.createdAt >= dayStart)).slice().reverse();
-    const today = totalsSince(all, dayStart);
-    const list = el('ul', { class: 'sh-list' });
-    let lastDay = '';
-    for (const s of shown) {
-      if (this.showAll) {
-        const d = new Date(s.createdAt).toLocaleDateString([], { dateStyle: 'medium' });
-        if (d !== lastDay) {
-          lastDay = d;
-          list.append(el('li', { class: 'sh-dayhead' }, d));
-        }
-      }
-      list.append(el('li', {}, el('button', { type: 'button', class: 'sh-row', onclick: (e) => this.openDetails(s.id, e.currentTarget as Element) }, ...this.rowContent(s))));
-    }
-    const fiat = this.headline(today);
-    const csvBtn = el('button', { type: 'button', class: 'sh-btn', id: 'sh-csv', disabled: all.length === 0, onclick: () => this.exportCsv() }, 'Export CSV');
-    const clearBtn = el('button', { type: 'button', class: 'sh-btn ghost', id: 'sh-clear', disabled: all.length === 0, onclick: (e) => this.askClear(e.currentTarget as Element) }, 'Clear list');
-    const toggle = el('button', { type: 'button', class: 'ap-textbtn', id: 'sh-showall', onclick: () => { this.showAll = !this.showAll; this.renderSalesView(); } }, this.showAll ? 'Show today only' : 'Show earlier days');
-    this.hostBody.append(
-      el(
-        'div',
-        { class: 'sh-bar' },
-        el('div', { class: 'sh-brand' }, el('button', { type: 'button', class: 'sh-iconbtn', id: 'sh-back', onclick: () => { this.view = 'till'; this.render(); } }, '← Till'), this.demo ? el('span', { class: 'ap-demo' }, 'Demo') : null),
-        el('div', { class: 'sh-bar-btns' }, csvBtn, clearBtn),
-      ),
-      el(
-        'div',
-        { class: 'sh-sales' },
-        el('div', { class: 'sh-summary' }, el('p', { class: 'sh-eyebrow' }, 'Today'), el('p', { class: 'sh-bigtotal', id: 'sh-total' }, fiat || dogeTotalText(today)), el('p', { class: 'sh-sub', id: 'sh-total-doge' }, `${fiat ? dogeTotalText(today) + ' · ' : ''}${today.count} ${today.count === 1 ? 'sale' : 'sales'}`)),
-        shown.length ? list : el('p', { class: 'sh-sub sh-empty' }, this.showAll ? 'No sales yet.' : 'No sales today.'),
-        el('p', { class: 'sh-help' }, toggle),
-      ),
-    );
-  }
-
-  private exportCsv(): void {
-    const d = new Date(this.now());
-    const name = `dogecoin-sales-${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}.csv`;
-    const text = salesToCsv(this.allSales());
-    (this.deps.download ?? ((n: string, t: string) => downloadText(n, t)))(name, text);
-    this.announce('Sales exported');
-  }
-
-  private askClear(opener: Element): void {
-    const m = this.confirm;
-    clear(m.body);
-    clear(m.foot);
-    const n = this.allSales().length;
-    m.body.append(el('p', {}, `This removes ${n} ${n === 1 ? 'sale' : 'sales'} from this browser. Export a CSV first if you want to keep them.`));
-    m.foot.append(
-      el('button', { type: 'button', class: 'u-btn alt sm', id: 'sh-clear-no', onclick: () => m.close() }, 'Keep them'),
-      el('button', { type: 'button', class: 'u-btn sm', id: 'sh-clear-yes', onclick: () => {
-        this.activeId = null;
-        if (this.demo) this.demoSales = [];
-        else { this.sales = []; this.deps.store.clearSales(); }
-        m.close();
-        this.view === 'sales' ? this.renderSalesView() : this.render();
-      } }, 'Clear list'),
-    );
-    m.open(opener);
-  }
-
-  private openDetails(id: string, opener: Element): void {
-    const s = this.allSales().find((x) => x.id === id);
-    if (!s) return;
-    const m = this.details;
-    clear(m.body);
-    clear(m.foot);
-    const h = m.head.querySelector('h3');
-    if (h) h.textContent = this.amountText(s).replace(/(\.\d*?)0+ DOGE$/, '$1 DOGE');
-    const row = (k: string, v: Node | string) => el('div', { class: 'sh-dl' }, el('dt', {}, k), el('dd', {}, v));
-    const dl = el('dl', { class: 'sh-details' });
-    dl.append(row('Status', el('span', { class: 'sh-status-chip is-' + s.status }, STATUS_LABEL[s.status] + (s.demo ? ' (demo)' : ''))), row('Time', fullTime(s.createdAt)));
-    if (isFiat(s.currency) && s.fiatMinor !== undefined) dl.append(row('Amount', formatFiat(BigInt(s.fiatMinor), s.currency)));
-    const exact = el('dd', { class: 'sh-mono' }, this.doge8(s), ' DOGE ');
-    const copyExact = el('button', { type: 'button', class: 'ap-textbtn', onclick: (e) => void copyWithFlash(e.currentTarget as HTMLElement, formatScaled(BigInt(s.koinu), 8)) }, 'Copy');
-    exact.append(copyExact);
-    dl.append(el('div', { class: 'sh-dl' }, el('dt', {}, 'Exact DOGE'), exact));
-    if (s.rateE8 && isFiat(s.currency)) dl.append(row('Rate for this sale', `1 DOGE = ${CURRENCY_SYMBOL[s.currency]}${formatScaled(BigInt(s.rateE8), 8, 2)} (${s.rateSource ?? 'rate'}${s.rateTime ? ', ' + hhmm(s.rateTime) : ''})`));
-    if (s.note) dl.append(row('Note', s.note));
-    if (s.txid) {
-      const dd = el('dd', { class: 'sh-mono sh-wrap' }, s.txid + ' ');
-      dd.append(el('button', { type: 'button', class: 'ap-textbtn', onclick: (e) => void copyWithFlash(e.currentTarget as HTMLElement, s.txid as string) }, 'Copy'));
-      dl.append(el('div', { class: 'sh-dl' }, el('dt', {}, 'Transaction'), dd));
-    } else dl.append(row('Transaction', s.status === 'marked' ? 'Not known (marked as paid by hand)' : 'Not known yet'));
-    if (s.txid && s.confirmations !== undefined) dl.append(row('Confirmations', String(s.confirmations)));
-    dl.append(row('Network', NET_NAME[s.network]));
-    m.body.append(dl);
-    if (s.status === 'waiting' || s.status === 'expired') {
-      m.foot.append(
-        el('button', { type: 'button', class: 'u-btn alt sm', onclick: () => { this.applyUpdates([{ saleId: s.id, event: { type: 'cancel', at: this.now() } }]); m.close(); } }, 'Cancel sale'),
-        el('button', { type: 'button', class: 'u-btn alt sm', onclick: () => { this.applyUpdates([{ saleId: s.id, event: { type: 'mark', at: this.now() } }]); m.close(); } }, 'Mark as paid'),
+  install(opener: Element): void {
+    const k = this.installer.kind();
+    if (k === 'prompt') void this.installer.prompt().then(() => this.refreshChrome());
+    else if (k === 'ios') {
+      const m = this.modals.install;
+      clear(m.body);
+      clear(m.foot);
+      const ipad = /iPad|Macintosh/.test(navigator.userAgent);
+      m.body.append(
+        el(
+          'ol',
+          { class: 'sh-iossteps' },
+          el('li', {}, el('span', { class: 'sh-iosicon' }, icon('share', 'sh-ic')), el('span', {}, 'Tap ', el('b', {}, 'Share'), ipad ? ' at the top right of Safari.' : ' in Safari. On newer iPhones it is under the ⋯ button.')),
+          el('li', {}, el('span', { class: 'sh-iosicon is-plus', 'aria-hidden': 'true' }, '+'), el('span', {}, 'Choose ', el('b', {}, 'Add to Home Screen'), '. Scroll the list if you do not see it.')),
+          el('li', {}, el('img', { class: 'sh-iosicon is-app', src: 'icons/icon-180.png', alt: '', width: '44', height: '44' }), el('span', {}, 'Tap ', el('b', {}, 'Add'), '. Open Shop from its icon: it runs full screen.')),
+        ),
+        el('p', { class: 'u-help' }, 'In Chrome on iPhone or iPad the Share button is in the address bar.'),
       );
-      if (s.status === 'waiting') {
-        m.foot.append(el('button', { type: 'button', class: 'u-btn sm', onclick: () => { m.close(); this.activeId = s.id; this.view = 'till'; this.render(); } }, 'Show QR'));
-      }
-    } else m.foot.append(el('button', { type: 'button', class: 'u-btn sm', onclick: () => m.close() }, 'Close'));
-    m.open(opener);
-  }
-
-  /* --- counter sign --- */
-
-  private buildSign(): void {
-    const host = this.deps.signRoot;
-    if (!host) return;
-    clear(host);
-    if (!this.cfg.address) return;
-    const link = buildPaymentLink({ address: this.cfg.address, koinu: 0n, ...(this.cfg.shopName ? { label: this.cfg.shopName } : {}) });
-    const qr = el('div', { class: 'sg-qr' });
-    qr.innerHTML = qrSvg(link, 'QR code for ' + (this.cfg.shopName || 'this shop'));
-    put(
-      host,
-      el('img', { class: 'sg-coin', src: '../images/coin.png', alt: '', width: '120', height: '120' }),
-      el('p', { class: 'sg-small' }, 'Pay with'),
-      el('h2', { class: 'sg-title' }, 'Dogecoin accepted here'),
-      this.cfg.shopName ? el('p', { class: 'sg-shop' }, this.cfg.shopName) : null,
-      qr,
-      el('p', { class: 'sg-how' }, 'Scan with any Dogecoin wallet, then ask us for the amount.'),
-      el('p', { class: 'sg-addr' }, this.cfg.address),
-    );
+      m.foot.append(
+        el('button', { type: 'button', class: 'u-btn alt sm', onclick: () => { this.deps.store.saveUi({ ...this.deps.store.loadUi(), installHidden: true }); m.close(); this.refreshChrome(); } }, 'Do not show again'),
+        el('button', { type: 'button', class: 'u-btn sm', onclick: () => m.close() }, 'Done'),
+      );
+      m.open(opener);
+    }
   }
 
   /* --- settings --- */
 
-  openSettings(opener: Element): void {
-    const m = this.settings;
-    clear(m.body);
-    clear(m.foot);
-    const cfg = this.cfg;
-    const demo = !!this.demo;
-    const save = () => {
-      this.saveConfig();
-      this.buildSign();
-      if (this.view === 'till') this.updateTill();
-      this.updateStatusLine();
-    };
-
-    // Shop
-    const nameIn = el('input', { type: 'text', id: 'sh-s-name', maxlength: '60', autocomplete: 'off' });
-    nameIn.value = cfg.shopName;
-    nameIn.addEventListener('input', () => {
-      this.cfg = { ...this.cfg, shopName: nameIn.value.trim().slice(0, 60) };
-      save();
-      const shop = this.hostBody.querySelector('.sh-shop');
-      if (shop) shop.textContent = this.cfg.shopName || 'Till';
-    });
-    const curSel = el('select', { id: 'sh-s-cur', 'aria-label': 'Currency' });
-    for (const c of [...FIAT_CURRENCIES, 'DOGE'] as Currency[]) curSel.append(el('option', { value: c, selected: c === cfg.currency }, CURRENCY_LABEL[c]));
-    curSel.addEventListener('change', () => {
-      this.cfg = { ...this.cfg, currency: curSel.value as Currency };
-      this.entry = '';
-      save();
-      this.lastUnit = this.unit();
-      rateBlock();
-      void this.refreshRate();
-    });
-    const addrIn = el('input', { type: 'text', id: 'sh-s-addr', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', class: 'sh-mono', 'aria-describedby': 'sh-s-addr-state' });
-    addrIn.value = cfg.address;
-    const addrState = el('p', { class: 'u-help', id: 'sh-s-addr-state', role: 'status', 'aria-live': 'polite' });
-    if (cfg.address) addrState.append(el('span', { class: 'u-ok' }, `Valid address on the ${netLabel(cfg.network)}.`));
-    addrIn.disabled = demo;
-    addrIn.addEventListener('input', () => {
-      const v = addrIn.value.trim();
-      clear(addrState);
-      if (looksSecret(v)) {
-        addrIn.value = '';
-        addrState.append(el('span', { class: 'u-bad' }, 'That looks like a private key or recovery phrase, so it was cleared. Paste your receiving address.'));
-        return;
-      }
-      const net = addressNetwork(v);
-      if (!net) {
-        if (v) addrState.append(el('span', { class: 'u-bad' }, 'Not a valid Dogecoin address yet. The old address stays in use.'));
-        return;
-      }
-      const changedNet = net !== this.cfg.network;
-      this.cfg = { ...this.cfg, address: v, network: net };
-      addrState.append(el('span', { class: 'u-ok' }, `Valid address on the ${netLabel(net)}.`));
-      if (changedNet) {
-        this.verified = '';
-        this.server = { state: 'none', message: '' };
-        if (this.cfg.server) {
-          addrState.append(el('br'), 'Check the server again below: it must serve ' + net + '.');
-        }
-      }
-      save();
-      drawFree();
-    });
-
-    // Server
-    const srvIn = el('input', { type: 'text', id: 'sh-s-server', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', placeholder: 'https://your-server.example.com' });
-    srvIn.value = isPublicService(cfg.server) ? '' : cfg.server;
-    const srvState = el('p', { class: 'u-help', id: 'sh-s-server-state', role: 'status', 'aria-live': 'polite' });
-    const comm = el('div', { class: 'sh-comm', id: 'sh-comm' });
-    const makeSrc = (url: string): Source => this.makeSourceFor(url, 8_000);
-    const check = async (url: string, apply: boolean): Promise<boolean> => {
-      const v = validateServerUrl(url);
-      if (!v.ok) {
-        clear(srvState);
-        srvState.append(el('span', { class: 'u-bad' }, v.reason));
-        return false;
-      }
-      clear(srvState);
-      srvState.append('Checking…');
-      const r = await checkServer(makeSrc(v.url), this.cfg.network);
-      clear(srvState);
-      if (!r.ok) {
-        srvState.append(el('span', { class: 'u-bad' }, r.reason));
-        return false;
-      }
-      srvState.append(el('span', { class: 'u-ok' }, `Connected. This is a ${netLabel(r.network)} server.`));
-      if (apply) {
-        if (isPublicService(v.url)) srvIn.value = '';
-        this.cfg = { ...this.cfg, server: v.url };
-        this.source = null;
-        this.sourceKey = '';
-        this.verified = '';
-        this.server = { state: 'ok', message: '' };
-        save();
-      }
-      return true;
-    };
-    const srvBtn = el('button', { type: 'button', class: 'u-btn sm', id: 'sh-s-check', onclick: async () => {
-      if (srvIn.value.trim() === '') {
-        this.cfg = { ...this.cfg, server: '' };
-        this.source = null;
-        this.server = { state: 'none', message: '' };
-        save();
-        clear(srvState);
-        srvState.append('No server. You confirm each payment yourself.');
-        return;
-      }
-      await check(srvIn.value, true);
-    } }, 'Check and use');
-    srvIn.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') srvBtn.click();
-    });
-    const commBtn = el('button', { type: 'button', class: 'u-btn alt sm', id: 'sh-s-community', onclick: () => {
-      renderCommunityRows(comm, communityFor(this.cfg.network), (c) => checkServer(makeSrc(c.url), this.cfg.network), (c) => { srvIn.value = c.url; void check(c.url, true); });
-    } }, 'Check community servers');
-    // The free public service: main network only, used only after "Use this" (the till marks sales paid
-    // from what it reports, so the shop owner chooses it knowingly).
-    const freeHost = el('div', { id: 'sh-free' });
-    const drawFree = () => {
-      clear(freeHost);
-      if (demo) return;
-      if (this.cfg.network !== 'mainnet') {
-        freeHost.append(el('p', { class: 'u-help', id: 'sh-free-none' }, 'There is no free public service for the test network. Add your own server.'));
-        return;
-      }
-      freeHost.append(publicServiceRow({
-        id: 'sh-s-free',
-        inUse: isPublicService(this.cfg.server),
-        probe: Boolean(this.cfg.address),
-        check: async () => {
-          const r = await checkServer(makeSrc(PUBLIC_SERVICE_URL), this.cfg.network);
-          return r.ok ? { ok: true } : r;
-        },
-        use: () => void check(PUBLIC_SERVICE_URL, true).then(() => drawFree()),
-        stop: () => {
-          this.cfg = { ...this.cfg, server: '' };
-          this.source = null;
-          this.sourceKey = '';
-          this.server = { state: 'none', message: '' };
-          save();
-          clear(srvState);
-          srvState.append('No server. You confirm each payment yourself.');
-          drawFree();
-        },
-        budget: () => budgetLine(this.publicSource().budget().blockcypher, this.now()),
-      }));
-    };
-    drawFree();
-    const confSel = el('select', { id: 'sh-s-conf', 'aria-label': 'Confirmations required' });
-    for (const [v, label] of [[0, '0: as soon as it is seen'], [1, '1 confirmation'], [3, '3 confirmations']] as const) confSel.append(el('option', { value: String(v), selected: v === cfg.confirmations }, label));
-    confSel.addEventListener('change', () => {
-      this.cfg = { ...this.cfg, confirmations: Number(confSel.value) as 0 | 1 | 3 };
-      save();
-    });
-
-    // Rate
-    const rateWrap = el('div', { id: 'sh-s-rate' });
-    const rateBlock = () => {
-      clear(rateWrap);
-      const c = this.cfg.currency;
-      if (demo) {
-        rateWrap.append(el('p', { class: 'u-help' }, 'The demo uses a fixed rate of 1 DOGE = $0.08.'));
-        return;
-      }
-      if (!isFiat(c)) {
-        rateWrap.append(el('p', { class: 'u-help' }, 'DOGE only: no exchange rate is needed.'));
-        return;
-      }
-      const r = this.currentRate();
-      const mval = this.cfg.manualRates[c];
-      rateWrap.append(...rateControls({
-        id: 'sh-s',
-        currency: c,
-        line: r ? `1 DOGE = ${CURRENCY_SYMBOL[c]}${formatScaled(BigInt(r.priceE8), 8, 2)} · ${r.manual ? 'set by hand' : r.source + (r.time ? ', ' + hhmm(r.time) : '')}` : 'No live rate yet.',
-        manualText: mval ? formatScaled(BigInt(mval), 8, 2) : '',
-        refresh: async () => {
-          const ok = this.feed.canRefresh() ? await this.feed.refresh() : null;
-          if (ok) this.deps.store.saveRates(this.feed.all());
-          this.afterRate();
-          return ok;
-        },
-        setManual: (p) => {
-          const rest = { ...this.cfg.manualRates };
-          if (p === null) delete rest[c];
-          else rest[c] = p;
-          this.cfg = { ...this.cfg, manualRates: rest };
-          save();
-          this.afterRate();
-          rateBlock();
-        },
-      }));
-    };
-    this.updateSettingsRate = rateBlock;
-    rateBlock();
-
-    // Theme
-    const theme = el('input', { type: 'checkbox', class: 'u-switch', id: 'sh-s-dark', role: 'switch', 'aria-labelledby': 'sh-s-dark-l' });
-    theme.checked = cfg.theme === 'dark';
-    theme.addEventListener('change', () => {
-      this.cfg = { ...this.cfg, theme: theme.checked ? 'dark' : 'light' };
-      this.saveConfig();
-      this.app.dataset.theme = this.cfg.theme;
-      this.deps.onTheme?.(this.cfg.theme);
-    });
-
-    const installBtn = el('button', { type: 'button', class: 'u-btn alt sm', id: 'sh-s-install', hidden: !this.installPrompt, onclick: () => void this.installPrompt?.prompt() }, 'Install');
-
-    const group = (title: string, ...kids: (Node | null)[]) => el('div', { class: 'ap-sgroup' }, el('h4', {}, title), ...kids);
-    m.body.append(
-      group('Shop', el('label', { for: 'sh-s-name' }, 'Shop name'), nameIn, el('label', { for: 'sh-s-cur' }, 'Currency'), curSel, el('label', { for: 'sh-s-addr' }, 'Your Dogecoin address'), addrIn, addrState),
-      group(
-        'Payment detection',
-        freeHost,
-        el('label', { for: 'sh-s-server' }, 'Your server'),
-        el('div', { class: 'u-row ap-nowrap' }, srvIn, srvBtn),
-        srvState,
-        el('p', { class: 'u-help' }, 'A server tells the till when a payment arrives. Without one, the till still works and you tap Mark as paid. A server must serve the same network as your address.'),
-        el('div', { class: 'u-row' }, commBtn),
-        comm,
-        el('div', { class: 'u-set' }, el('div', {}, el('b', {}, 'Confirmations required'), el('small', {}, 'Used when a server is connected')), confSel),
-        el('p', { class: 'u-help' }, 'Each sale adds a few koinu (the smallest part of a DOGE) to its amount, so two sales at the same time can be told apart. The exact amount is shown on the customer screen.'),
-      ),
-      group('Exchange rate', rateWrap),
-      group('Appearance', el('div', { class: 'u-set' }, el('div', { id: 'sh-s-dark-l' }, el('b', {}, 'Dark theme'), el('small', {}, 'Easier on the eyes in a dim shop')), theme)),
-      group(
-        'On this device',
-        el('p', { class: 'u-help' }, 'To keep the till on your home screen: in your browser menu choose Add to Home Screen (phone) or Install (computer). It opens full screen and keeps working when the connection drops.'),
-        el('div', { class: 'u-row' }, installBtn),
-      ),
-      group(
-        'Counter sign',
-        el('p', { class: 'u-help' }, 'A printable A5 sign with your shop name and a QR code for your address.'),
-        el('div', { class: 'u-row' }, el('button', { type: 'button', class: 'u-btn alt sm', id: 'sh-s-print', onclick: () => (this.deps.print ?? (() => window.print()))() }, 'Print counter sign')),
-      ),
-      group('Not at a counter?', el('p', { class: 'u-help' }, 'To ask one person for money, ', el('a', { class: 'ap-textbtn', href: '../link/' }, 'make a payment link'), '.')),
-    );
-    m.foot.append(el('button', { type: 'button', class: 'u-btn sm', id: 'sh-s-done', onclick: () => m.close() }, 'Done'));
-    m.dialog.addEventListener('close', () => { this.updateSettingsRate = undefined; }, { once: true });
-    m.open(opener);
+  openSettings(opener: Element, focusId?: string): void {
+    this.guard('Enter the staff PIN to open Settings.', () => openSettings(this, opener, focusId), opener);
   }
+
+  download(name: string, text: string, type?: string): void {
+    (this.deps.download ?? ((n: string, t: string, ty?: string) => downloadText(n, t, ty)))(name, text, type);
+  }
+  async share(text: string, title: string): Promise<boolean> {
+    if (this.deps.share) return this.deps.share(text, title);
+    const nav = navigator as Navigator & { share?: (d: { text: string; title: string }) => Promise<void> };
+    if (!nav.share) return false;
+    try {
+      await nav.share({ text, title });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  isStandalone(): boolean {
+    return isStandalone();
+  }
+}
+
+/** A few paid sales earlier today for the demo's Today screen (testnet, labelled Demo). */
+export function demoHistory(now: number): Sale[] {
+  const day = startOfDay(now);
+  const plan: [number, number, [string, number, number][]][] = [
+    [8, 12, [['Flat white', 2, 450], ['Croissant', 1, 375]]],
+    [8, 47, [['Espresso', 1, 300]]],
+    [9, 20, [['Sandwich', 1, 895], ['Orange juice', 1, 400]]],
+    [10, 5, [['Tea', 2, 325], ['Muffin', 2, 350]]],
+    [11, 30, [['Flat white', 1, 450], ['Cookie', 3, 225]]],
+    [12, 10, [['Sandwich', 2, 895], ['Tea', 1, 325]]],
+    [12, 41, [['Espresso', 2, 300]]],
+    [13, 15, [['Flat white', 1, 450], ['Muffin', 1, 350]]],
+  ];
+  const out: Sale[] = [];
+  let k = 0;
+  for (const [h, m, lines] of plan) {
+    const at = day + (h * 60 + m) * 60_000;
+    if (at > now - 5 * 60_000) continue;
+    k++;
+    const subtotal = lines.reduce((t, [, q, p]) => t + q * p, 0);
+    const koinu = BigInt(subtotal) * 1_250_000_000n / 100n + BigInt(k);
+    out.push({
+      id: 'demo' + k,
+      createdAt: at,
+      status: k === 4 ? 'marked' : 'paid',
+      address: DEMO_ADDRESS,
+      network: DEMO_NETWORK,
+      currency: 'USD',
+      fiatMinor: String(subtotal),
+      rateE8: DEMO_RATE_E8,
+      rateSource: DEMO_RATE_SOURCE,
+      baseKoinu: (koinu - BigInt(k)).toString(),
+      tag: k,
+      koinu: koinu.toString(),
+      note: '',
+      needConfirmations: 1,
+      lines: lines.map(([name, qty, unit]) => ({ name, qty, unit: String(unit) })),
+      subtotal: String(subtotal),
+      ...(k === 4 ? {} : { txid: ('de' + k).padEnd(64, '0'), confirmations: 1 }),
+      paidAt: at + 60_000,
+      expiresAt: at + 15 * 60_000,
+      demo: true,
+    });
+  }
+  return out;
 }

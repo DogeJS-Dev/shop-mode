@@ -37,3 +37,37 @@ export function matchSale(sale: Pick<Sale, 'address' | 'koinu' | 'createdAt'>, t
   }
   return best;
 }
+
+/** True when a transaction can belong to a sale made at `createdAt` (unconfirmed, or confirmed after it, with clock slack). */
+export function freshFor(tx: SeenTx, createdAt: number): boolean {
+  return !(tx.status.confirmed && tx.status.blockTime !== undefined && tx.status.blockTime < Math.floor(createdAt / 1000) - TIME_SLACK_S);
+}
+
+export interface Partial {
+  /** Koinu paid to the address by the counted transactions. */
+  received: bigint;
+  txids: string[];
+  /** Fewest confirmations among them. */
+  confirmations: number;
+}
+
+/**
+ * Payments in parts, for a sale that is the ONLY open sale on its address: every unclaimed, fresh transaction
+ * paying the address that was not already there when the till first looked (`before`) counts towards it.
+ * The caller treats an exact sum as paid, less as "Underpaid", more as "More than asked". Null when nothing counts.
+ */
+export function partialFor(sale: Pick<Sale, 'address' | 'createdAt'>, txs: readonly SeenTx[], tipHeight: number | null, claimed: ReadonlySet<string>, before: ReadonlySet<string>): Partial | null {
+  let received = 0n;
+  const txids: string[] = [];
+  let confirmations = Infinity;
+  for (const tx of txs) {
+    if (claimed.has(tx.txid) || before.has(tx.txid) || !freshFor(tx, sale.createdAt)) continue;
+    let v = 0n;
+    for (const o of tx.outputs) if (o.address === sale.address) v += o.valueKoinu;
+    if (v <= 0n) continue;
+    received += v;
+    txids.push(tx.txid);
+    confirmations = Math.min(confirmations, tipHeight === null ? (tx.status.confirmed ? 1 : 0) : confirmationsOf(tx, tipHeight));
+  }
+  return txids.length ? { received, txids, confirmations: confirmations === Infinity ? 0 : confirmations } : null;
+}

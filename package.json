@@ -1,7 +1,7 @@
 {
   "name": "@dogejs/shop",
-  "version": "0.2.0",
-  "description": "Shop mode: a point-of-sale screen for taking Dogecoin payments in person. Static files only.",
+  "version": "0.3.0",
+  "description": "DogeJS Shop: an installable point-of-sale app (PWA) for taking Dogecoin payments in person on a tablet or phone. Static files only.",
   "keywords": [
     "dogecoin",
     "doge",

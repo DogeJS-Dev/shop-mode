@@ -1,5 +1,6 @@
 import type { Currency } from './money.js';
 import type { Network } from './config.js';
+import { formatDogeText } from './money.js';
 
 export type SaleStatus = 'waiting' | 'paid' | 'marked' | 'cancelled' | 'expired';
 
@@ -11,8 +12,19 @@ export const STATUS_LABEL: Record<SaleStatus, string> = {
   expired: 'Expired',
 };
 
-/** A waiting sale older than this is shown as expired (it can still be marked as paid or cancelled). */
+/** Default time a sale waits for its payment (the till's setting, 10 to 60 minutes). */
+export const SALE_TIMEOUT_MS = 15 * 60 * 1000;
+/** A sale whose payment was seen keeps being checked for confirmations up to this age. */
+export const CONFIRMING_MAX_MS = 60 * 60 * 1000;
+/** Kept for 0.2 callers: the longest a sale can stay open. */
 export const SALE_EXPIRES_MS = 24 * 60 * 60 * 1000;
+
+/** One line of a sale, as sold (amounts in minor units of the sale's currency, decimal strings). */
+export interface SaleLine {
+  name: string;
+  qty: number;
+  unit: string;
+}
 
 export interface Sale {
   id: string;
@@ -23,7 +35,7 @@ export interface Sale {
   network: Network;
   /** The unit the till was in when the sale was made. */
   currency: Currency;
-  /** Fiat minor units as a decimal string, for fiat sales. */
+  /** Fiat minor units as a decimal string, for fiat sales: what the customer pays (with tax added and tip). */
   fiatMinor?: string;
   /** Frozen rate for this sale, priceE8 as a decimal string, for fiat sales. */
   rateE8?: string;
@@ -41,43 +53,118 @@ export interface Sale {
   confirmations?: number;
   paidAt?: number;
   demo?: boolean;
+  /* 0.3.0 */
+  /** Items sold; absent for a plain typed amount from Shop 0.2. */
+  lines?: SaleLine[];
+  /** Minor units of `currency`: before tax and tip, the tax (added or included), and the tip. */
+  subtotal?: string;
+  tax?: string;
+  taxBp?: number;
+  taxIncluded?: boolean;
+  tip?: string;
+  /** When the sale stops waiting (ms). Absent: createdAt + 15 minutes. */
+  expiresAt?: number;
+  /** Koinu received so far when it was less (or more) than the exact amount, from one or more payments. */
+  receivedKoinu?: string;
+  /** Every transaction counted towards this sale when it came in parts. */
+  txids?: string[];
+  /** A refund made by hand and noted by the shop (the sale leaves the day's totals). */
+  refund?: { at: number; note: string };
+  /** How the sale was paid when marked by hand while offline or without a server. */
+  offline?: boolean;
 }
 
 export type SaleEvent =
-  | { type: 'seen'; txid: string; confirmations: number; at: number }
-  | { type: 'mark'; at: number }
+  | { type: 'seen'; txid: string; confirmations: number; at: number; txids?: string[] }
+  | { type: 'partial'; receivedKoinu: string; txids: string[] }
+  | { type: 'mark'; at: number; offline?: boolean }
   | { type: 'cancel'; at: number }
+  | { type: 'refund'; at: number; note: string }
   | { type: 'expire' };
+
+export function expiresAt(s: Pick<Sale, 'createdAt' | 'expiresAt'>): number {
+  return s.expiresAt ?? s.createdAt + SALE_TIMEOUT_MS;
+}
 
 /**
  * The life of one sale. Waiting is the only open state; Paid, Marked paid and Cancelled are final.
- * Expired is a waiting sale that nobody has paid for a day: it can still be marked as paid or cancelled.
- * Returns the same object when the event changes nothing.
+ * Expired is a waiting sale whose time ran out with no payment seen: it can still be marked as paid or
+ * cancelled, and a "Check now" that finds its payment still completes it. A sale whose payment was seen
+ * never expires; it waits for its confirmations. Returns the same object when the event changes nothing.
  */
 export function transition(sale: Sale, ev: SaleEvent): Sale {
+  if (ev.type === 'refund') {
+    if (sale.status !== 'paid' && sale.status !== 'marked') return sale;
+    const note = ev.note.trim().slice(0, 200);
+    return { ...sale, refund: { at: ev.at, note } };
+  }
   const open = sale.status === 'waiting' || sale.status === 'expired';
   if (!open) return sale;
   switch (ev.type) {
     case 'seen': {
-      if (sale.status === 'expired') return sale;
       const confirmations = Math.max(0, Math.floor(ev.confirmations));
+      const parts = ev.txids && ev.txids.length > 1 ? { txids: ev.txids.slice(0, 20) } : {};
       if (confirmations >= sale.needConfirmations) {
-        return { ...sale, status: 'paid', txid: ev.txid, confirmations, paidAt: ev.at };
+        const { receivedKoinu: _r, ...rest } = sale;
+        return { ...rest, ...parts, status: 'paid', txid: ev.txid, confirmations, paidAt: ev.at };
       }
-      if (sale.txid === ev.txid && sale.confirmations === confirmations) return sale;
-      return { ...sale, txid: ev.txid, confirmations };
+      if (sale.status === 'waiting' && sale.txid === ev.txid && sale.confirmations === confirmations) return sale;
+      const { receivedKoinu: _r, ...rest } = sale;
+      return { ...rest, ...parts, status: 'waiting', txid: ev.txid, confirmations };
+    }
+    case 'partial': {
+      if (sale.txid) return sale;
+      if (!/^\d{1,20}$/.test(ev.receivedKoinu) || ev.receivedKoinu === '0') return sale;
+      if (sale.receivedKoinu === ev.receivedKoinu) return sale;
+      return { ...sale, receivedKoinu: ev.receivedKoinu, txids: ev.txids.slice(0, 20) };
     }
     case 'mark':
-      return { ...sale, status: 'marked', paidAt: ev.at };
+      return { ...sale, status: 'marked', paidAt: ev.at, ...(ev.offline ? { offline: true } : {}) };
     case 'cancel':
       return { ...sale, status: 'cancelled' };
     case 'expire':
-      return sale.status === 'waiting' ? { ...sale, status: 'expired' } : sale;
+      return sale.status === 'waiting' && !sale.txid ? { ...sale, status: 'expired' } : sale;
   }
 }
 
 export function isOpen(sale: Sale): boolean {
   return sale.status === 'waiting';
+}
+
+/** Paid or marked paid, and not refunded: counts in the day's takings. */
+export function counts(sale: Sale): boolean {
+  return (sale.status === 'paid' || sale.status === 'marked') && !sale.refund;
+}
+
+export type SaleStateKind = 'waiting' | 'seen' | 'confirming' | 'underpaid' | 'overpaid' | 'paid' | 'marked' | 'expired' | 'cancelled';
+
+export interface SaleState {
+  kind: SaleStateKind;
+  /** Short label for chips: "Waiting", "Seen", "Confirming 1 of 3", "Underpaid", ... */
+  label: string;
+  /** The sentence for the sale screen. */
+  text: string;
+}
+
+/** What to show for a sale right now. */
+export function saleState(s: Sale): SaleState {
+  if (s.status === 'cancelled') return { kind: 'cancelled', label: 'Cancelled', text: 'Cancelled' };
+  if (s.status === 'paid') return { kind: 'paid', label: 'Paid', text: 'Paid' };
+  if (s.status === 'marked') return { kind: 'marked', label: 'Marked paid', text: 'Marked paid by hand' };
+  const need = s.needConfirmations;
+  if (s.txid) {
+    const n = s.confirmations ?? 0;
+    if (n === 0) return { kind: 'seen', label: 'Seen', text: `Payment seen. Waiting for ${need === 1 ? 'its confirmation' : need + ' confirmations'}.` };
+    return { kind: 'confirming', label: `Confirming ${n} of ${need}`, text: `Payment seen. Confirming ${n} of ${need}.` };
+  }
+  if (s.receivedKoinu) {
+    const got = BigInt(s.receivedKoinu);
+    const want = BigInt(s.koinu);
+    if (got < want) return { kind: 'underpaid', label: 'Underpaid', text: `Underpaid: ${formatDogeText(want - got, true)} DOGE more needed.` };
+    if (got > want) return { kind: 'overpaid', label: 'More than asked', text: `Received ${formatDogeText(got, true)} DOGE, more than asked. Tap Mark as paid if that is right.` };
+  }
+  if (s.status === 'expired') return { kind: 'expired', label: 'Expired', text: 'Expired: no payment was seen in time.' };
+  return { kind: 'waiting', label: 'Waiting', text: 'Waiting for payment' };
 }
 
 export function newSaleId(now: number, random: () => number = Math.random): string {
@@ -88,5 +175,12 @@ export function newSaleId(now: number, random: () => number = Math.random): stri
 export function startOfDay(t: number): number {
   const d = new Date(t);
   d.setHours(0, 0, 0, 0);
+  return d.getTime();
+}
+
+/** Start of the local day after the one containing `t` (handles daylight saving changes). */
+export function startOfNextDay(t: number): number {
+  const d = new Date(startOfDay(t));
+  d.setDate(d.getDate() + 1);
   return d.getTime();
 }
