@@ -1,0 +1,69 @@
+{
+  "name": "@dogejs/shop",
+  "version": "0.2.0",
+  "description": "Shop mode: a point-of-sale screen for taking Dogecoin payments in person. Static files only.",
+  "keywords": [
+    "dogecoin",
+    "doge",
+    "point-of-sale",
+    "pos",
+    "payment",
+    "qr-code"
+  ],
+  "homepage": "https://dogejs.com/shop/",
+  "bugs": {
+    "url": "https://github.com/DogeJS-Dev/shop-mode/issues",
+    "email": "hello@dogejs.com"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/DogeJS-Dev/shop-mode.git"
+  },
+  "author": "DogeJS contributors <hello@dogejs.com> (https://dogejs.com/)",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": [
+    "./dist/shop.js"
+  ],
+  "main": "dist/index.mjs",
+  "module": "dist/index.mjs",
+  "types": "dist/types/src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/types/src/index.d.ts",
+      "import": "./dist/index.mjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md",
+    "THIRD_PARTY_LICENSES"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit -p . && tsc --noEmit -p tsconfig.test.json",
+    "prepare": "node -e \"if(!require('fs').existsSync('build.mjs'))process.exit(0);require('child_process').execSync('npm run build',{stdio:'inherit'})\""
+  },
+  "dependencies": {
+    "@dogejs/backends": "github:DogeJS-Dev/backends#v0.3.0",
+    "@dogejs/core": "github:DogeJS-Dev/core#v0.4.1",
+    "qrcode-generator": "^1.4.4"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "esbuild": "^0.24.0",
+    "jsdom": "^25.0.0",
+    "typescript": "^5.6.0",
+    "vitest": "^2.1.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
