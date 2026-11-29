@@ -2,6 +2,7 @@ import { addressNetwork } from '../shared/address.js';
 export { addressNetwork, addressHint } from '../shared/address.js';
 import { validateServerUrl } from './servers.js';
 import { isCurrency, type Currency, isFiat, type FiatCurrency } from './money.js';
+import { PUBLIC_SERVICE_URL } from '../shared/public-service.js';
 
 import type { Network } from '../shared/servers.js';
 export type { Network };
@@ -42,7 +43,25 @@ export interface Config {
   saleTimeoutMin: SaleTimeout;
   paper: Paper;
   pin: PinHash | null;
+  /* 0.4.0 */
+  /**
+   * True once the owner chose how payments are checked (a server, the free service, or none). Until then a
+   * main network till checks with the free public service by default (see `effectiveServer`).
+   */
+  serverChosen: boolean;
+  /** Play a short chime on the till when a payment is detected. */
+  chime: boolean;
+  /** Block explorer link for a transaction on receipts: `{txid}` is replaced; '' = no link or QR. */
+  explorer: string;
+  /** An optional line under the shop name on receipts (address, phone, website). */
+  receiptLine: string;
+  /** The last line of every receipt. */
+  receiptFooter: string;
 }
+
+/** Verified 2026-11-29: https://dogechain.com/tx/<txid> answers 200 with the transaction page (dogechain.info redirects there). */
+export const DEFAULT_EXPLORER = 'https://dogechain.com/tx/{txid}';
+export const DEFAULT_FOOTER = 'Thank you!';
 
 export const DEFAULT_CONFIG: Config = {
   version: 2,
@@ -60,7 +79,39 @@ export const DEFAULT_CONFIG: Config = {
   saleTimeoutMin: 15,
   paper: '80mm',
   pin: null,
+  serverChosen: false,
+  chime: false,
+  explorer: DEFAULT_EXPLORER,
+  receiptLine: '',
+  receiptFooter: DEFAULT_FOOTER,
 };
+
+/**
+ * The server the till checks payments with: the owner's choice, or, when the owner never chose, the free public
+ * service for a main network address (on from the first run). '' = no automatic checking.
+ */
+export function effectiveServer(c: Pick<Config, 'server' | 'serverChosen' | 'network' | 'address'>): string {
+  if (c.server) return c.server;
+  if (c.serverChosen) return '';
+  return c.address && c.network === 'mainnet' ? PUBLIC_SERVICE_URL : '';
+}
+
+/** An explorer template is an https URL containing {txid}. */
+export function validExplorer(t: string): boolean {
+  if (!t.includes('{txid}')) return false;
+  try {
+    const u = new URL(t.replace('{txid}', '0'.repeat(64)));
+    return u.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+/** The explorer link for a transaction, or '' when there is none (no template, test network, not a txid). */
+export function explorerLink(template: string, txid: string | undefined, network: Network): string {
+  if (!txid || !/^[0-9a-f]{64}$/.test(txid) || network !== 'mainnet' || !validExplorer(template)) return '';
+  return template.replace('{txid}', txid);
+}
 
 /** Largest tax rate accepted: 50%. */
 export const MAX_TAX_BP = 5000;
@@ -107,6 +158,13 @@ export function sanitizeConfig(raw: unknown): Config {
   if (p && typeof p === 'object' && isHex(p.salt, 16, 64) && isHex(p.hash, 64, 64) && typeof p.iter === 'number' && Number.isInteger(p.iter) && p.iter >= 1000 && p.iter <= 10_000_000) {
     c.pin = { salt: p.salt, hash: p.hash, iter: p.iter };
   }
+  // 0.4: a till saved before had no choice recorded. A server it uses counts as chosen; '' does not, so a main
+  // network till of 0.3 starts checking with the free service (the owner can turn it off in Settings).
+  c.serverChosen = r.serverChosen === true || c.server !== '';
+  if (typeof r.chime === 'boolean') c.chime = r.chime;
+  if (typeof r.explorer === 'string' && (r.explorer === '' || (r.explorer.length <= 200 && validExplorer(r.explorer)))) c.explorer = r.explorer;
+  if (typeof r.receiptLine === 'string') c.receiptLine = r.receiptLine.trim().slice(0, 80);
+  if (typeof r.receiptFooter === 'string') c.receiptFooter = r.receiptFooter.trim().slice(0, 80);
   return c;
 }
 

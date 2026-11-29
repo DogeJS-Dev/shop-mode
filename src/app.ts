@@ -1,5 +1,5 @@
 import { EsploraLiteBackend } from '@dogejs/backends/lite';
-import { addressHint, addressNetwork, DEFAULT_CONFIG, type Config } from './config.js';
+import { addressHint, addressNetwork, DEFAULT_CONFIG, effectiveServer, type Config } from './config.js';
 import { createSale } from './create.js';
 import { DEMO_ADDRESS, DEMO_NETWORK, DEMO_RATE_E8, DEMO_RATE_SOURCE, DemoSource } from './demo.js';
 import { checkServer, pollSales, type Source } from './detect.js';
@@ -19,10 +19,15 @@ import { checkNowAt, DEMO_PLAN, FREE_PLAN, HOUR_MS, nextCheckAt, PollLedger, SER
 import { dayReport, fiatText } from './history.js';
 import { PinLock } from './pin.js';
 import { Installer, isIos, isStandalone, WakeLock } from './pwa.js';
-import { openSettings, openItems } from './ui-settings.js';
+import { openInstallSheet, promptButton } from './ui-install.js';
+import { openSettings } from './ui-settings.js';
 import { renderToday, openDetails } from './ui-today.js';
 import { askPin } from './ui-pin.js';
 import { openReceipt } from './ui-print.js';
+import { StaffGesture } from './staff.js';
+import { itemSuggestions, longPress, openItemSheet } from './ui-items.js';
+import { chime, vibrate } from './sound.js';
+import type { CartLine } from './cart.js';
 
 export interface AppDeps {
   root: HTMLElement;
@@ -50,6 +55,10 @@ export interface AppDeps {
   online?: () => boolean;
   /** Base path of site images (default '../../images/'). */
   images?: string;
+  /** Plays the payment chime (default: a short tone with Web Audio). */
+  chime?: () => void;
+  /** Vibrates where supported (default: navigator.vibrate). */
+  vibrate?: (ms: number) => void;
 }
 
 export interface Rate {
@@ -59,7 +68,7 @@ export interface Rate {
   manual: boolean;
 }
 
-export type View = 'setup' | 'till' | 'today';
+export type View = 'setup' | 'start' | 'till' | 'today';
 
 /** A charge waiting for the customer to choose a tip. */
 interface PendingCharge {
@@ -90,6 +99,7 @@ const ICON = {
   customer: '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3" y="4" width="18" height="13" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M8 21h8M12 17v4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
   lock: '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 11h12v9H6zM8.5 11V8a3.5 3.5 0 0 1 7 0v3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   share: '<svg viewBox="0 0 50 50" aria-hidden="true" focusable="false"><path d="M25 6v26M16 15l9-9 9 9" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M17 21h-6v23h28V21h-6" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linejoin="round"/></svg>',
+  install: '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 3v12M7 10l5 5 5-5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M5 17v3h14v-3" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   check: '<svg viewBox="0 0 52 52" aria-hidden="true" focusable="false"><circle class="c" cx="26" cy="26" r="24"/><path class="t" d="M14 27l8 8 16-17"/></svg>',
 };
 export function icon(name: keyof typeof ICON, cls = 'sh-ic'): HTMLElement {
@@ -97,6 +107,10 @@ export function icon(name: keyof typeof ICON, cls = 'sh-ic'): HTMLElement {
   s.innerHTML = ICON[name];
   return s;
 }
+
+/** Keypad keys: width to height, and the largest width (px). */
+export const KEY_ASPECT = 1.36;
+export const KEY_MAX = 128;
 
 export class ShopApp {
   cfg: Config;
@@ -113,6 +127,13 @@ export class ShopApp {
   customer = false;
   pending: PendingCharge | null = null;
   padTab: 'keys' | 'items' = 'keys';
+  /** The items grid is in Edit mode (tap a tile to change it). */
+  editItems = false;
+  /** First-run suggestions still on offer (ids). */
+  suggestions: string[] = [];
+  private staff: StaffGesture | null = null;
+  private ro: ResizeObserver | null = null;
+  private custPushed = false;
   todayDay: number;
   readonly feed: RateFeed;
   readonly now: () => number;
@@ -143,7 +164,7 @@ export class ShopApp {
   private notices: HTMLElement;
   readonly hostBody: HTMLElement;
   private custHost: HTMLElement;
-  readonly modals: { settings: Modal; details: Modal; confirm: Modal; cart: Modal; receipt: Modal; pin: Modal; items: Modal; install: Modal; day: Modal };
+  readonly modals: { settings: Modal; details: Modal; confirm: Modal; cart: Modal; receipt: Modal; pin: Modal; items: Modal; item: Modal; install: Modal; day: Modal };
 
   constructor(readonly deps: AppDeps) {
     this.now = deps.now ?? Date.now;
@@ -165,10 +186,11 @@ export class ShopApp {
       details: makeModal('sh-details', 'Sale'),
       confirm: makeModal('sh-confirm', 'Are you sure?'),
       cart: makeModal('sh-cartsheet', 'Current sale'),
-      receipt: makeModal('sh-receipt', 'Receipt'),
+      receipt: makeModal('sh-receiptsheet', 'Receipt'),
       pin: makeModal('sh-pin', 'Staff PIN'),
-      items: makeModal('sh-items', 'Quick items', true),
-      install: makeModal('sh-installsheet', 'Add Shop to your Home Screen'),
+      items: makeModal('sh-items', 'Items', true),
+      item: makeModal('sh-itemsheet', 'Add an item'),
+      install: makeModal('sh-installsheet', 'Install Shop', true),
       day: makeModal('sh-day', 'Close the day'),
     };
     this.app = el('div', { class: 'sh-app', id: 'sh-app' });
@@ -183,7 +205,31 @@ export class ShopApp {
     this.cart = emptyCart(this.lastUnit);
     this.padTab = this.tillItems().length ? 'items' : 'keys';
     this.wasOnline = this.online();
+    if (this.view === 'till') this.restoreSession();
     this.render();
+    // The back gesture (or button) while the customer screen shows returns to the till; the sale stays.
+    window.addEventListener('popstate', () => {
+      if (this.custPushed) {
+        this.custPushed = false;
+        if (this.customer) this.showCustomer(false);
+      }
+    });
+    window.addEventListener('pagehide', () => this.saveSession());
+    // Rotation, Split View, Stage Manager, browser bars coming and going: the keypad is sized again.
+    let raf = 0;
+    const relayout = () => {
+      if (raf) return;
+      raf = window.requestAnimationFrame?.(() => {
+        raf = 0;
+        this.layoutKeys();
+      }) ?? 0;
+    };
+    window.addEventListener('resize', relayout);
+    if (typeof ResizeObserver !== 'undefined') {
+      this.ro = new ResizeObserver(relayout);
+      this.ro.observe(this.app);
+    }
+    this.installedNote();
     this.applyTheme();
     this.timer = window.setInterval(() => void this.tick(), 1000);
     this.rateTimer = window.setInterval(() => void this.refreshRate(), 60_000);
@@ -322,8 +368,8 @@ export class ShopApp {
   }
   private source_(): Source | null {
     if (this.demo) return this.demo.source;
-    if (!this.cfg.server) return null;
-    const key = this.cfg.server;
+    const key = this.serverUrl();
+    if (!key) return null;
     if (this.source && this.sourceKey === key) return this.source;
     try {
       this.source = this.makeSourceFor(key, 10_000);
@@ -334,8 +380,36 @@ export class ShopApp {
     this.verified = '';
     return this.source;
   }
+  /** The server payments are checked with ('' = none): the owner's choice or the free service by default. */
+  serverUrl(): string {
+    return this.demo ? '' : effectiveServer(this.cfg);
+  }
   usesFree(): boolean {
-    return !this.demo && isPublicService(this.cfg.server);
+    return !this.demo && isPublicService(this.serverUrl());
+  }
+  /**
+   * Whether payments will be detected by themselves right now, and if not, why (shown on the staff side before
+   * a sale starts, so nobody waits for a green screen that cannot come).
+   */
+  autoCheck(): { on: boolean; why: string } {
+    if (this.demo) return { on: true, why: '' };
+    const url = this.serverUrl();
+    if (!url) return { on: false, why: this.cfg.network === 'testnet' ? 'no server for the test network' : 'turned off in Settings' };
+    if (!this.online()) return { on: false, why: 'offline' };
+    if (this.server.state === 'paused' && this.pausedUntil > this.now()) return { on: false, why: 'the free service\'s hourly allowance is used up until ' + hhmm(this.pausedUntil) };
+    if (this.server.state === 'bad') return { on: false, why: this.server.message || 'the server is not answering' };
+    if (this.usesFree()) {
+      const p = this.plan();
+      const at = this.ledger.fitsAt(1, p.hourCap ?? 80, p.dayCap ?? 800, this.now());
+      if (at > this.now() + 60_000) return { on: false, why: 'the free service\'s allowance is used up' + (Number.isFinite(at) ? ' until ' + hhmm(at) : '') };
+      try {
+        const b = this.publicSource().budget().blockcypher;
+        if (b.nextAt > this.now() + 2000) return { on: false, why: 'the free service\'s hourly allowance is used up until ' + hhmm(b.nextAt) };
+      } catch {
+        /* no budget store */
+      }
+    }
+    return { on: true, why: '' };
   }
   plan(): PollPlan {
     if (this.demo) return this.deps.plans?.demo ?? DEMO_PLAN;
@@ -365,7 +439,7 @@ export class ShopApp {
   private async tick(): Promise<void> {
     this.expireLocal();
     if (this.polling) return;
-    const src = this.demo ? this.demo.source : this.cfg.server ? 1 : null;
+    const src = this.demo ? this.demo.source : this.serverUrl() ? 1 : null;
     if (!src || !this.online()) return;
     if (this.server.state === 'paused' && this.pausedUntil > this.now()) return;
     const sales = this.allSales().filter((s) => s.network === this.cfg.network);
@@ -453,13 +527,46 @@ export class ShopApp {
     });
     if (!changed) return;
     const wasActive = this.activeSale();
+    const before = new Map(this.allSales().map((x) => [x.id, x.status]));
     this.setSales(next);
+    // A payment found by the checks (not one marked by hand): the optional chime and a short buzz.
+    if (next.some((x) => x.status === 'paid' && before.get(x.id) !== 'paid')) this.paidFeedback();
     const now = this.activeSale();
     if (now && wasActive && (now.status !== wasActive.status || saleState(now).label !== saleState(wasActive).label)) {
       const st = saleState(now);
       this.announce(st.kind === 'paid' ? `Paid. ${this.amountText(now)}` : st.text);
     }
     this.refreshSale();
+  }
+
+  private paidFeedback(): void {
+    if (this.cfg.chime) (this.deps.chime ?? chime)();
+    (this.deps.vibrate ?? vibrate)(180);
+  }
+
+  /* ---------- the sale in progress survives a reload ---------- */
+
+  saveSession(): void {
+    if (this.demo || this.view === 'setup') return;
+    this.deps.store.saveSession({
+      activeId: this.activeId,
+      entry: this.entry,
+      note: this.note,
+      cart: { currency: this.cart.currency, lines: this.cart.lines.map((l) => ({ key: l.key, ...(l.itemId ? { itemId: l.itemId } : {}), name: l.name, unit: l.unit.toString(), qty: l.qty })) },
+      pending: this.pending ? { currency: this.pending.currency, lines: this.pending.lines, subtotal: this.pending.subtotal.toString(), note: this.pending.note } : null,
+      at: this.now(),
+    });
+  }
+  private restoreSession(): void {
+    const ss = this.deps.store.loadSession(this.now());
+    if (!ss) return;
+    const u = this.unit();
+    if (ss.cart.currency === u) this.cart = { currency: u, lines: ss.cart.lines.map((l): CartLine => ({ key: l.key, ...(l.itemId ? { itemId: l.itemId } : {}), name: l.name, unit: BigInt(l.unit), qty: l.qty })) };
+    if (ss.cart.currency === u || ss.entry === '') this.entry = ss.entry;
+    this.note = ss.note.slice(0, 120);
+    const a = ss.activeId ? this.sales.find((x) => x.id === ss.activeId) : undefined;
+    if (a && a.status !== 'cancelled') this.activeId = a.id;
+    else if (ss.pending && ss.pending.currency === u) this.pending = { currency: u, lines: ss.pending.lines, subtotal: BigInt(ss.pending.subtotal), note: ss.pending.note };
   }
 
   activeSale(): Sale | null {
@@ -489,6 +596,7 @@ export class ShopApp {
     if (bar && this.view !== 'setup') bar.replaceWith(this.bar());
     this.updateNotices();
     this.updateStatus();
+    promptButton(this);
     if (this.view === 'till') this.refreshSale();
     if (this.view === 'setup') this.render();
   }
@@ -502,6 +610,7 @@ export class ShopApp {
     this.tillEls = null;
     this.updateNotices();
     if (this.view === 'setup') this.renderSetup();
+    else if (this.view === 'start') this.renderStart();
     else if (this.view === 'today') renderToday(this);
     else this.renderTill();
     this.renderCustomer();
@@ -523,11 +632,11 @@ export class ShopApp {
   /* --- top bar --- */
 
   bar(): HTMLElement {
-    const left = el('div', { class: 'sh-brand' }, el('img', { class: 'sh-logo', src: this.images + 'coin-96.png', alt: '', width: '28', height: '28' }), el('span', { class: 'sh-shop', title: this.cfg.shopName || 'Shop' }, this.cfg.shopName || 'Shop'));
+    const left = el('div', { class: 'sh-brand' }, el('img', { class: 'sh-logo', src: 'icons/icon-192.png', alt: '', width: '28', height: '28' }), el('span', { class: 'sh-shop', title: this.cfg.shopName || 'Shop' }, this.cfg.shopName || 'Shop'));
     const pills = el('div', { class: 'sh-pills', id: 'sh-pills' });
     const right = el('div', { class: 'sh-bar-btns' });
     const inst = this.installer.kind();
-    if (inst && !this.deps.store.loadUi().installHidden) right.append(el('button', { type: 'button', class: 'sh-iconbtn sh-install', id: 'sh-install', onclick: (e) => this.install(e.currentTarget as Element) }, 'Install app'));
+    if (inst && !this.deps.store.loadUi().installHidden) right.append(el('button', { type: 'button', class: 'sh-iconbtn sh-install', id: 'sh-install', 'aria-label': 'Install Shop', onclick: (e) => this.install(e.currentTarget as Element) }, icon('install'), el('span', { class: 'sh-lbl' }, 'Install Shop')));
     if (this.view === 'today') {
       left.prepend(el('button', { type: 'button', class: 'sh-iconbtn sh-back', id: 'sh-back', 'aria-label': 'Back to the till', onclick: () => { this.view = 'till'; this.render(); } }, icon('back'), el('span', {}, 'Till')));
     } else {
@@ -559,10 +668,11 @@ export class ShopApp {
     const a = this.activeSale();
     const s = document.getElementById('sh-state-text');
     if (s && a) s.textContent = this.stateLine(a);
+    this.drawCheckLine();
   }
   private serverPill(): [string, string, string] {
     if (this.demo) return ['Simulated checks', 'is-ok', 'Payments are simulated in the demo'];
-    if (!this.cfg.server) return ['You confirm payments', '', 'No server: check your wallet and tap Mark as paid'];
+    if (!this.serverUrl()) return ['You confirm payments', '', 'No automatic checking: check your wallet and tap Mark as paid'];
     if (this.server.state === 'paused') return ['Checks paused', 'is-warn', this.server.message];
     if (this.server.state === 'bad') return ['Server problem', 'is-bad', this.server.message];
     return [this.usesFree() ? 'Free service' : 'Server', this.server.state === 'ok' ? 'is-ok' : '', this.usesFree() ? 'Payments are checked with the free public service' : 'Payments are checked with your server'];
@@ -574,7 +684,7 @@ export class ShopApp {
     if (st.kind !== 'waiting' && st.kind !== 'expired') return st.text;
     if (this.demo) return st.text;
     if (!this.online()) return 'Offline: check your wallet, then tap Mark as paid.';
-    if (!this.cfg.server) return st.kind === 'expired' ? st.text : 'Check your wallet, then tap Mark as paid.';
+    if (!this.serverUrl()) return st.kind === 'expired' ? st.text : 'Check your wallet, then tap Mark as paid.';
     if (this.server.state === 'paused' || this.server.state === 'bad') return this.server.message;
     return st.text;
   }
@@ -634,9 +744,11 @@ export class ShopApp {
       if (!addr) return;
       this.cfg = { ...this.cfg, address: addr, network: addressNetwork(addr) ?? 'mainnet', currency: cur, shopName: name.value.trim().slice(0, 60) };
       this.saveConfig();
-      this.view = 'till';
       this.lastUnit = this.unit();
       this.cart = emptyCart(this.lastUnit);
+      // Next: "Add your first items" (skippable), unless items exist already (a restored or older till).
+      this.view = this.items.length ? 'till' : 'start';
+      this.suggestions = itemSuggestions(this.cfg.currency).map((i) => i.id);
       this.render();
       void this.refreshRate();
     };
@@ -649,7 +761,8 @@ export class ShopApp {
       el(
         'div',
         { class: 'sh-setup', id: 'sh-setup' },
-        el('img', { class: 'sh-setup-coin', src: this.images + 'coin-96.png', alt: '', width: '56', height: '56' }),
+        inst ? this.installCard('sh-install-setup') : null,
+        el('img', { class: 'sh-setup-coin', src: 'icons/icon-192.png', alt: '', width: '56', height: '56' }),
         el('h1', { class: 'sh-h' }, 'Take Dogecoin at your counter'),
         el('p', { class: 'sh-sub' }, 'Set up once. Everything stays in this browser.'),
         el('label', { for: 'sh-addr' }, 'Your Dogecoin address'),
@@ -661,10 +774,78 @@ export class ShopApp {
         name,
         el('div', { class: 'sh-setup-go' }, go),
         el('p', { class: 'sh-setup-alt' }, el('button', { type: 'button', class: 'ap-textbtn', id: 'sh-demo-in', onclick: () => this.startDemo() }, 'Try the demo'), ' ', el('span', {}, 'No address needed. Test network, nothing real.')),
-        inst ? el('p', { class: 'sh-setup-alt' }, el('button', { type: 'button', class: 'ap-textbtn', id: 'sh-install-setup', onclick: (e) => this.install(e.currentTarget as Element) }, 'Install the app'), ' ', el('span', {}, 'Opens full screen from your home screen.')) : null,
       ),
     );
     if (!isIos() && window.matchMedia?.('(pointer: fine)').matches) setTimeout(() => input.focus(), 0);
+  }
+
+  /** The big "Install Shop" card: the real icon, one line, one button. */
+  installCard(id: string): HTMLElement {
+    return el(
+      'div',
+      { class: 'sh-installcard', id: id + '-card' },
+      el('img', { class: 'sh-installcard-ic', src: 'icons/icon-180.png', alt: '', width: '56', height: '56' }),
+      el('div', { class: 'sh-installcard-t' }, el('b', {}, 'Put Shop on your Home Screen'), el('span', {}, 'It opens full screen, like an app, and works offline.')),
+      el('button', { type: 'button', class: 'sh-btn primary sh-installcard-go', id, onclick: (e) => this.install(e.currentTarget as Element) }, 'Install Shop'),
+    );
+  }
+
+  /* --- after setup: "Add your first items" --- */
+
+  private renderStart(): void {
+    const sug = itemSuggestions(this.cfg.currency).filter((i) => this.suggestions.includes(i.id));
+    const list = el('ul', { class: 'sh-sugs', id: 'sh-sugs' });
+    for (const it of sug) {
+      list.append(
+        el(
+          'li',
+          { class: 'sh-sug' },
+          el('span', { class: 'sh-item sh-sug-tile' + (it.colour ? ' c-' + it.colour : ''), 'aria-hidden': 'true' }, el('span', { class: 'sh-item-n' }, it.name), el('span', { class: 'sh-item-p' }, moneyText(BigInt(it.price), it.currency))),
+          el('span', { class: 'sh-sug-t' }, el('b', {}, it.name), el('small', {}, moneyText(BigInt(it.price), it.currency))),
+          el('button', { type: 'button', class: 'sh-btn primary sh-sug-add', 'data-sug': it.id, 'aria-label': `Add ${it.name}`, onclick: () => {
+            this.saveItems([...this.items, { ...it, id: 'i' + it.id.slice(4) + Date.now().toString(36) }]);
+            this.suggestions = this.suggestions.filter((x) => x !== it.id);
+            this.announce(`${it.name} added`);
+            this.render();
+            (this.hostBody.querySelector('.sh-sug-add') as HTMLElement | null ?? document.getElementById('sh-start-done'))?.focus({ preventScroll: true });
+          } }, 'Add'),
+          el('button', { type: 'button', class: 'sh-iconbtn sh-sug-x', 'data-sug-x': it.id, 'aria-label': `No ${it.name}`, onclick: () => {
+            this.suggestions = this.suggestions.filter((x) => x !== it.id);
+            this.render();
+            (this.hostBody.querySelector('.sh-sug-add') as HTMLElement | null ?? document.getElementById('sh-start-done'))?.focus({ preventScroll: true });
+          } }, '✕'),
+        ),
+      );
+    }
+    const mine = el('ul', { class: 'sh-mine', id: 'sh-mine' });
+    for (const it of this.items) mine.append(el('li', { class: 'sh-item' + (it.colour ? ' c-' + it.colour : '') }, el('span', { class: 'sh-item-n' }, it.name), el('span', { class: 'sh-item-p' }, moneyText(BigInt(it.price), it.currency))));
+    const done = () => {
+      this.view = 'till';
+      this.padTab = this.tillItems().length ? 'items' : 'keys';
+      this.render();
+    };
+    this.hostBody.append(
+      el(
+        'div',
+        { class: 'sh-setup sh-start', id: 'sh-start-items' },
+        el('p', { class: 'sh-eyebrow' }, 'Step 2 of 2'),
+        el('h1', { class: 'sh-h' }, 'Add your first items'),
+        el('p', { class: 'sh-sub' }, 'Items are buttons on the till: tap one to add it to a sale. You can change them any time.'),
+        this.items.length ? mine : null,
+        sug.length ? el('p', { class: 'sh-label' }, 'Suggestions') : null,
+        sug.length ? list : null,
+        el('div', { class: 'u-row sh-start-own' }, el('button', { type: 'button', class: 'sh-btn', id: 'sh-start-add', onclick: (e) => openItemSheet(this, null, e.currentTarget as Element) }, '+ Add your own item')),
+        el('div', { class: 'sh-setup-go' }, el('button', { type: 'button', class: 'sh-charge', id: 'sh-start-done', onclick: done }, this.items.length ? 'Open the till' : 'Skip for now')),
+        el('p', { class: 'sh-setup-alt' }, 'You can also type any amount on the keypad.'),
+      ),
+    );
+  }
+
+  afterItems(): void {
+    if (this.view === 'till') {
+      this.renderPad();
+      this.updateTill();
+    } else if (this.view === 'start') this.render();
   }
 
   /* --- the till --- */
@@ -677,6 +858,7 @@ export class ShopApp {
     charge: HTMLButtonElement;
     add: HTMLButtonElement;
     rateLine: HTMLElement;
+    checkLine: HTMLElement;
     help: HTMLElement;
     side: HTMLElement;
     pad: HTMLElement;
@@ -693,6 +875,7 @@ export class ShopApp {
     const display = el('div', { class: 'sh-display', role: 'group', 'aria-label': 'Amount' }, el('div', { class: 'sh-display-top' }, amountLabel, cartChip), amount, conv);
     const help = el('p', { class: 'sh-help sh-padhelp', id: 'sh-help', role: 'status', 'aria-live': 'polite' });
     const rateLine = el('p', { class: 'sh-rate', id: 'sh-rate' });
+    const checkLine = el('p', { class: 'sh-checkline', id: 'sh-checkline' });
     const charge = el('button', { type: 'button', class: 'sh-charge', id: 'sh-charge', disabled: true, onclick: () => this.charge() }, 'Charge');
     const add = el('button', { type: 'button', class: 'sh-btn sh-addbtn', id: 'sh-add', hidden: true, onclick: () => this.addEntry() }, '+ Add');
 
@@ -711,12 +894,13 @@ export class ShopApp {
     tabs.append(mkTab('keys', 'Keypad'), mkTab('items', 'Items'));
     const pad = el('div', { class: 'sh-padbody', id: 'sh-padbody', role: 'tabpanel' });
     const side = el('section', { class: 'sh-side', id: 'sh-side', 'aria-label': 'Current sale' });
-    const chargebar = el('div', { class: 'sh-chargebar' }, help, el('div', { class: 'sh-chargerow' }, add, charge), rateLine);
+    const chargebar = el('div', { class: 'sh-chargebar' }, help, checkLine, el('div', { class: 'sh-chargerow' }, add, charge), rateLine);
     const sale = el('section', { class: 'sh-salepane', id: 'sh-salepane', 'aria-label': 'Sale', hidden: true });
     const summary = el('section', { class: 'sh-salesum', id: 'sh-salesum', 'aria-label': 'This sale', hidden: true });
     const till = el('div', { class: 'sh-till', id: 'sh-till' }, display, tabs, pad, side, chargebar, summary, sale);
     this.hostBody.append(this.bar(), till);
-    this.tillEls = { amount, amountLabel, conv, cartChip, charge, add, rateLine, help, side, pad, till, sale, summary };
+    this.tillEls = { amount, amountLabel, conv, cartChip, charge, add, rateLine, checkLine, help, side, pad, till, sale, summary };
+    this.ro?.observe(pad);
     this.renderPad();
     this.refreshSale();
   }
@@ -732,36 +916,75 @@ export class ShopApp {
     t.pad.setAttribute('aria-labelledby', 'sh-tab-' + this.padTab);
     clear(t.pad);
     const items = this.tillItems();
-    t.pad.className = 'sh-padbody show-' + this.padTab + (items.length ? ' has-items' : ' no-items');
-    // Quick items (phones: under the Items tab; tall tablets: above the keypad)
-    const ib = el('div', { class: 'sh-itemsblock' });
-    const edit = (label: string, id: string, cls: string) => el('button', { type: 'button', class: cls, id, onclick: (e) => this.guard('Enter the staff PIN to edit quick items.', () => openItems(this), e.currentTarget as Element) }, label);
-    if (items.length === 0) {
-      const other = this.items.length > 0;
-      ib.append(
-        el(
-          'div',
-          { class: 'sh-noitems' },
-          el('p', {}, other ? `Your quick items are priced in another currency than the till (${this.unit()}).` : 'Add the things you sell once, then tap them to build a sale.'),
-          edit(other ? 'Edit quick items' : 'Add quick items', 'sh-items-add', 'sh-btn'),
-        ),
+    t.pad.className = 'sh-padbody show-' + this.padTab + (items.length || this.editItems ? ' has-items' : ' no-items');
+    // Items (phones: under the Items tab; tall tablets: above the keypad). The first tile adds an item.
+    const ib = el('div', { class: 'sh-itemsblock' + (this.editItems ? ' is-editing' : '') });
+    const guarded = (fn: (opener: Element) => void) => (e: Event) => {
+      const o = e.currentTarget as Element;
+      this.guard('Enter the staff PIN to change items.', () => fn(o), o);
+    };
+    const head = el(
+      'div',
+      { class: 'sh-items-head' },
+      el('h2', { class: 'sh-eyebrow', id: 'sh-items-h' }, this.editItems ? 'Edit items' : 'Items'),
+      this.editItems
+        ? el('button', { type: 'button', class: 'sh-btn primary sh-items-done', id: 'sh-items-done', onclick: () => { this.editItems = false; this.renderPad(); document.getElementById('sh-items-edit')?.focus({ preventScroll: true }); } }, 'Done')
+        : this.items.length
+          ? el('button', { type: 'button', class: 'sh-btn sh-items-editbtn', id: 'sh-items-edit', onclick: guarded(() => { this.editItems = true; this.renderPad(); document.getElementById('sh-items-done')?.focus({ preventScroll: true }); }) }, 'Edit items')
+          : null,
+    );
+    const grid = el('div', { class: 'sh-items', role: 'group', 'aria-labelledby': 'sh-items-h' });
+    const full = this.items.length >= 24;
+    grid.append(el('button', { type: 'button', class: 'sh-item sh-additem', id: 'sh-item-add', disabled: full, onclick: guarded((o) => openItemSheet(this, null, o)) }, el('span', { class: 'sh-additem-plus', 'aria-hidden': 'true' }, '+'), el('span', { class: 'sh-item-n' }, full ? '24 items (full)' : 'Add item')));
+    const shown = this.editItems ? this.items : items;
+    shown.forEach((it, idx) => {
+      const inCart = this.cart.lines.find((l) => l.itemId === it.id)?.qty ?? 0;
+      const other = it.currency !== this.unit();
+      const tile = el(
+        'button',
+        {
+          type: 'button',
+          class: 'sh-item' + (it.colour ? ' c-' + it.colour : '') + (other ? ' is-other' : ''),
+          'data-item': it.id,
+          'aria-label': this.editItems ? `Edit ${it.name}, ${moneyText(BigInt(it.price), it.currency)}` : `${it.name}, ${moneyText(BigInt(it.price), it.currency)}${inCart ? `, ${inCart} in the sale` : ''}`,
+          onclick: (e: Event) => (this.editItems ? openItemSheet(this, it, e.currentTarget as Element) : this.tapItem(it)),
+        },
+        el('span', { class: 'sh-item-n' }, it.name),
+        el('span', { class: 'sh-item-p' }, moneyText(BigInt(it.price), it.currency)),
+        inCart && !this.editItems ? el('span', { class: 'sh-item-q', 'aria-hidden': 'true' }, String(inCart)) : null,
+        this.editItems ? el('span', { class: 'sh-item-pen', 'aria-hidden': 'true' }, '✎') : null,
       );
-    } else {
-      const grid = el('div', { class: 'sh-items' });
-      for (const it of items) {
-        const inCart = this.cart.lines.find((l) => l.itemId === it.id)?.qty ?? 0;
-        grid.append(
+      if (!this.editItems) longPress(tile, () => this.guard('Enter the staff PIN to change items.', () => openItemSheet(this, it, tile), tile));
+      if (this.editItems) {
+        const move = (d: number) => {
+          const list = this.items.slice();
+          const j = idx + d;
+          if (j < 0 || j >= list.length) return;
+          [list[idx], list[j]] = [list[j] as QuickItem, list[idx] as QuickItem];
+          this.saveItems(list);
+          this.renderPad();
+          this.announce(`${it.name} moved ${d < 0 ? 'earlier' : 'later'}`);
+          (this.tillEls?.pad.querySelector(`[data-move="${it.id}:${d}"]`) as HTMLElement | null)?.focus({ preventScroll: true });
+        };
+        grid.append(el(
+          'div',
+          { class: 'sh-item-wrap' },
+          tile,
           el(
-            'button',
-            { type: 'button', class: 'sh-item' + (it.colour ? ' c-' + it.colour : ''), 'data-item': it.id, 'aria-label': `${it.name}, ${moneyText(BigInt(it.price), it.currency)}${inCart ? `, ${inCart} in the sale` : ''}`, onclick: () => this.tapItem(it) },
-            el('span', { class: 'sh-item-n' }, it.name),
-            el('span', { class: 'sh-item-p' }, moneyText(BigInt(it.price), it.currency)),
-            inCart ? el('span', { class: 'sh-item-q', 'aria-hidden': 'true' }, String(inCart)) : null,
+            'span',
+            { class: 'sh-item-move' },
+            el('button', { type: 'button', class: 'sh-item-mv', 'data-move': `${it.id}:-1`, 'aria-label': `Move ${it.name} earlier`, disabled: idx === 0, onclick: () => move(-1) }, '‹'),
+            el('button', { type: 'button', class: 'sh-item-mv', 'data-move': `${it.id}:1`, 'aria-label': `Move ${it.name} later`, disabled: idx === this.items.length - 1, onclick: () => move(1) }, '›'),
           ),
-        );
-      }
-      ib.append(grid, el('p', { class: 'sh-items-edit' }, edit('Edit items', 'sh-items-edit', 'ap-textbtn')));
-    }
+        ));
+      } else grid.append(tile);
+    });
+    ib.append(head, grid);
+    if (!this.editItems && items.length === 0) {
+      const other = this.items.length > 0;
+      ib.append(el('p', { class: 'sh-items-empty', id: 'sh-items-empty' }, other ? `Your items are priced in another currency than the till (${this.unit()}). Tap Edit items to change them.` : 'No items yet: add what you sell, then tap it to build a sale.'));
+    } else if (this.editItems) ib.append(el('p', { class: 'sh-items-empty' }, 'Tap an item to rename, re-price, recolour or delete it. Use ‹ › to reorder.'));
+    else ib.append(el('p', { class: 'sh-items-empty is-tip' }, 'Tip: press and hold an item to change it.'));
     // Keypad
     const keys = el('div', { class: 'sh-keys' });
     const mk = (label: string | Node, key: string, aria?: string) =>
@@ -769,6 +992,31 @@ export class ShopApp {
     for (const k of ['1', '2', '3', '4', '5', '6', '7', '8', '9']) keys.append(mk(k, k));
     keys.append(mk('.', '.', 'Decimal point'), mk('0', '0'), mk(icon('del'), 'back', 'Delete'));
     t.pad.append(ib, el('div', { class: 'sh-keysblock' }, keys));
+    this.layoutKeys();
+  }
+
+  /**
+   * Sizes the keypad to the space it has: keys keep one shape (KEY_ASPECT wide to 1 high), equal gaps, at most
+   * KEY_MAX px wide; the block is centred. Sets --kw, --kh and --kg on the till (the amount display uses them
+   * to line up with the keypad). Runs after every redraw and on every resize or rotation.
+   */
+  layoutKeys(): void {
+    const t = this.tillEls;
+    if (!t) return;
+    const kb = t.pad.querySelector<HTMLElement>('.sh-keysblock');
+    if (!kb) return;
+    const r = kb.getBoundingClientRect();
+    if (r.width < 10 || r.height < 10) return;
+    const g = r.height < 260 ? 6 : r.width < 380 || r.height < 300 ? 8 : 10;
+    let kw = Math.min((r.width - 2 * g) / 3, ((r.height - 3 * g) / 4) * KEY_ASPECT, KEY_MAX);
+    kw = Math.max(36, Math.floor(kw));
+    const kh = Math.floor(kw / KEY_ASPECT);
+    const st = t.till.style;
+    if (st.getPropertyValue('--kw') !== kw + 'px' || st.getPropertyValue('--kh') !== kh + 'px') {
+      st.setProperty('--kw', kw + 'px');
+      st.setProperty('--kh', kh + 'px');
+      st.setProperty('--kg', g + 'px');
+    }
   }
 
   private key(k: string): void {
@@ -921,7 +1169,33 @@ export class ShopApp {
         el('button', { type: 'button', class: 'ap-textbtn', id: 'sh-setrate', onclick: (e) => this.openSettings(e.currentTarget as Element, 'sh-s-rate') }, 'Set a rate'),
       );
     }
+    this.drawCheckLine();
     this.renderSide();
+    this.saveSession();
+  }
+
+  /**
+   * One line above Charge: payments are checked by themselves (with a way to change it), or, plainly, that
+   * they are not and why, before the sale starts.
+   */
+  drawCheckLine(): void {
+    const n = this.tillEls?.checkLine;
+    if (!n) return;
+    clear(n);
+    if (this.demo) {
+      n.className = 'sh-checkline is-on';
+      n.append(el('span', { class: 'sh-dot', 'aria-hidden': 'true' }), 'Demo: payments are simulated.');
+      return;
+    }
+    const a = this.autoCheck();
+    const change = el('button', { type: 'button', class: 'ap-textbtn', id: 'sh-check-change', onclick: (e) => this.openSettings(e.currentTarget as Element, 'sh-s-detect') }, 'Change');
+    if (a.on) {
+      n.className = 'sh-checkline is-on';
+      n.append(el('span', { class: 'sh-dot', 'aria-hidden': 'true' }), this.usesFree() ? 'Payments are checked with a free public service. ' : 'Payments are checked with your server. ', change);
+    } else {
+      n.className = 'sh-checkline is-off';
+      n.append(el('span', { class: 'sh-dot', 'aria-hidden': 'true' }), el('b', {}, 'Automatic checking is off'), `: you will confirm payments yourself (${a.why}). `, change);
+    }
   }
 
   /** Right pane (tablet) / cart sheet (phone): the current sale, or today's summary. */
@@ -1093,8 +1367,8 @@ export class ShopApp {
 
   private qrPanel(s: Sale): HTMLElement {
     const st = saleState(s);
-    const manual = this.demo ? false : !this.cfg.server || !this.online() || this.server.state === 'paused' || this.server.state === 'bad';
-    const canCheck = !!this.cfg.server && !this.demo && this.online();
+    const manual = this.demo ? false : !this.autoCheck().on;
+    const canCheck = !!this.serverUrl() && !this.demo && this.online();
     const cancelBtn = el('button', { type: 'button', class: 'sh-btn ghost', id: 'sh-cancel' }, 'Cancel sale');
     cancelBtn.addEventListener('click', () => {
       if (this.cancelArmed && this.now() - this.cancelArmed < 4000) {
@@ -1148,7 +1422,7 @@ export class ShopApp {
   }
 
   markPaid(id: string): void {
-    this.applyUpdates([{ saleId: id, event: { type: 'mark', at: this.now(), ...(!this.online() || !this.cfg.server ? { offline: !this.online() } : {}) } }]);
+    this.applyUpdates([{ saleId: id, event: { type: 'mark', at: this.now(), ...(!this.online() || !this.serverUrl() ? { offline: !this.online() } : {}) } }]);
   }
 
   private paidPanel(s: Sale): HTMLElement {
@@ -1253,7 +1527,7 @@ export class ShopApp {
       const id = window.setTimeout(() => this.simulate(sale), 3500);
       this.demo.timers.push(id);
     }
-    if (this.cfg.server || this.demo) window.setTimeout(() => void this.tick(), 50);
+    if (this.serverUrl() || this.demo) window.setTimeout(() => void this.tick(), 50);
   }
 
   simulate(sale: Sale): void {
@@ -1273,6 +1547,26 @@ export class ShopApp {
     if (!on) this.refreshSale();
   }
 
+  /** Back to the till from the customer screen (Staff control, PIN, back gesture). */
+  backToStaff(): void {
+    // The finger that held the Staff control lifts over the till: ignore taps for a moment so it presses nothing.
+    const block = (e: Event) => {
+      if (!e.isTrusted) return;
+      e.preventDefault();
+      e.stopPropagation();
+    };
+    document.addEventListener('click', block, true);
+    window.setTimeout(() => document.removeEventListener('click', block, true), 450);
+    this.showCustomer(false);
+    const t = document.getElementById('sh-custview') ?? document.getElementById('sh-pending-show') ?? document.getElementById('sh-new');
+    t?.focus({ preventScroll: true });
+    this.announce('Back to the till');
+  }
+
+  private custHead: HTMLElement | null = null;
+  private custHeadKey = '';
+  private custBody: HTMLElement | null = null;
+
   private renderCustomer(): void {
     const h = this.custHost;
     const a = this.activeSale();
@@ -1280,34 +1574,70 @@ export class ShopApp {
     h.hidden = !show;
     this.app.classList.toggle('is-customer', show);
     document.documentElement.classList.toggle('sh-cust-open', show);
-    clear(h);
-    if (!show) return;
-    const hold = this.holdButton();
-    const head = el('div', { class: 'sh-c-head' }, el('span', { class: 'sh-c-shop' }, this.cfg.shopName || 'Pay with Dogecoin'), this.demo ? el('span', { class: 'ap-demo' }, 'Demo') : null, hold);
+    // One history entry while the customer screen shows: the back gesture returns to the till.
+    if (show && !this.custPushed) {
+      try {
+        history.pushState({ shopCustomer: 1 }, '');
+        this.custPushed = true;
+      } catch {
+        /* no history (sandboxed frame) */
+      }
+    } else if (!show && this.custPushed) {
+      this.custPushed = false;
+      try {
+        history.back();
+      } catch {
+        /* ignore */
+      }
+    }
+    if (!show) {
+      this.staff?.destroy();
+      this.staff = null;
+      this.custHead = null;
+      this.custHeadKey = '';
+      clear(h);
+      return;
+    }
+    // The head (with the Staff control) stays in place while the sale changes, so a hold in progress is never cut short.
+    const key = [this.cfg.shopName, this.demo ? 'd' : '', this.cfg.pin ? 'p' : ''].join('|');
+    if (!this.custHead || this.custHeadKey !== key || !h.contains(this.custHead)) {
+      this.staff?.destroy();
+      this.staff = null;
+      clear(h);
+      this.custHead = el('div', { class: 'sh-c-head' }, el('span', { class: 'sh-c-shop' }, this.cfg.shopName || 'Pay with Dogecoin'), this.demo ? el('span', { class: 'ap-demo' }, 'Demo') : null, this.staffControl());
+      this.custHeadKey = key;
+      this.custBody = el('div', { class: 'sh-c-body' });
+      h.append(this.custHead, this.custBody);
+    }
+    const bodyHost = this.custBody as HTMLElement;
     let body: HTMLElement;
     if (this.pending) body = this.tipView(this.pending);
     else if (a && (a.status === 'paid' || a.status === 'marked')) {
       const check = el('div', { class: 'sh-check is-big' });
       check.innerHTML = ICON.check;
-      body = el('div', { class: 'sh-c-paid' }, check, el('h1', { class: 'sh-c-thanks', id: 'sh-c-thanks' }, 'Paid, thank you'), ...this.amountBlock(a, ' is-c'));
+      body = el('div', { class: 'sh-c-paid', 'data-state': 'paid' }, check, el('h1', { class: 'sh-c-thanks', id: 'sh-c-thanks' }, 'Paid, thank you'), ...this.amountBlock(a, ' is-c'));
     } else if (a && a.status === 'expired') {
-      body = el('div', { class: 'sh-c-paid' }, el('h1', { class: 'sh-c-thanks is-muted' }, 'This payment request has ended'), el('p', { class: 'sh-c-hint' }, 'Please ask at the counter.'));
+      body = el('div', { class: 'sh-c-paid', 'data-state': 'expired' }, el('h1', { class: 'sh-c-thanks is-muted' }, 'This payment request has ended'), el('p', { class: 'sh-c-hint' }, 'Please ask at the counter.'));
     } else if (a) {
       const st = saleState(a);
+      const auto = this.autoCheck().on;
+      const line = st.kind === 'waiting' ? 'Waiting for payment…' : st.kind === 'seen' || st.kind === 'confirming' ? 'Payment seen, confirming…' : st.text;
       body = el(
         'div',
-        { class: 'sh-c-pay' },
+        { class: 'sh-c-pay', 'data-state': st.kind },
         el('div', { class: 'sh-c-qrcol' }, this.qrBox(a, 'sh-c-qr')),
         el(
           'div',
           { class: 'sh-c-info' },
           ...this.amountBlock(a, ' is-c'),
           el('p', { class: 'sh-c-hint' }, 'Scan with your Dogecoin wallet'),
-          el('p', { class: 'sh-c-state is-' + st.kind, role: 'status', 'aria-live': 'polite' }, st.kind === 'waiting' ? 'Send the exact amount shown.' : st.text),
+          el('p', { class: 'sh-c-state is-' + st.kind, id: 'sh-c-state', role: 'status', 'aria-live': 'polite' }, el('span', { class: 'sh-pulse', 'aria-hidden': 'true' }), el('span', {}, line)),
+          el('p', { class: 'sh-c-auto', id: 'sh-c-auto' }, auto ? 'This screen turns green by itself when your payment arrives.' : 'When you have paid, show your wallet at the counter.'),
         ),
       );
     } else body = el('div');
-    h.append(head, body);
+    clear(bodyHost);
+    bodyHost.append(body);
     if (!h.contains(document.activeElement)) (h.querySelector<HTMLElement>('[data-autofocus]') ?? h.querySelector<HTMLElement>('#sh-hold'))?.focus({ preventScroll: true });
   }
 
@@ -1342,40 +1672,37 @@ export class ShopApp {
     return box;
   }
 
-  /** "Hold to return": the staff press and hold it; a tap does nothing, so customers stay on their screen. */
-  private holdButton(): HTMLElement {
-    const btn = el('button', { type: 'button', class: 'sh-hold', id: 'sh-hold', 'aria-label': 'Staff: press and hold to return to the till', 'aria-describedby': 'sh-hold-hint' }, icon('lock'), el('span', { class: 'sh-hold-l' }, 'Hold'), el('span', { class: 'sh-hold-ring', 'aria-hidden': 'true' }));
-    const hint = el('span', { class: 'ap-offscreen', id: 'sh-hold-hint' }, 'Keep pressing for one second.');
-    let timer = 0;
-    const start = (e?: Event) => {
-      e?.preventDefault();
-      if (timer) return;
-      btn.classList.add('is-holding');
-      timer = window.setTimeout(() => {
-        timer = 0;
-        btn.classList.remove('is-holding');
-        this.showCustomer(false);
-        document.getElementById('sh-custview')?.focus({ preventScroll: true });
-      }, 1000);
-    };
-    const stop = () => {
-      if (timer) clearTimeout(timer);
-      timer = 0;
-      btn.classList.remove('is-holding');
-    };
-    btn.addEventListener('pointerdown', start);
-    btn.addEventListener('pointerup', stop);
-    btn.addEventListener('pointerleave', stop);
-    btn.addEventListener('pointercancel', stop);
-    btn.addEventListener('contextmenu', (e) => e.preventDefault());
-    btn.addEventListener('keydown', (e) => {
-      if ((e.key === 'Enter' || e.key === ' ') && !e.repeat) start(e);
-      else if (e.key === 'Enter' || e.key === ' ') e.preventDefault();
+  /**
+   * The Staff control in the top corner of the customer screen. With a PIN: tap, then the PIN. Without one:
+   * press and hold (a ring fills in about a second) or tap 3 times. See staff.ts for why it cannot get stuck.
+   */
+  private staffControl(): HTMLElement {
+    if (this.cfg.pin) {
+      const btn = el('button', { type: 'button', class: 'sh-staff is-pin', id: 'sh-hold', 'aria-label': 'Staff: return to the till (asks for the PIN)' }, icon('lock'), el('span', { class: 'sh-staff-l' }, el('b', {}, 'Staff'), el('small', {}, 'PIN')));
+      btn.addEventListener('click', () => askPin(this, 'Enter the staff PIN to return to the till.', () => this.backToStaff(), btn));
+      return btn;
+    }
+    const ring = el('span', { class: 'sh-staff-ring', 'aria-hidden': 'true' });
+    ring.innerHTML = '<svg viewBox="0 0 48 48" focusable="false"><circle class="bg" cx="24" cy="24" r="21"/><circle class="fg" cx="24" cy="24" r="21"/></svg>';
+    const dots = el('span', { class: 'sh-staff-dots', 'aria-hidden': 'true' }, el('i'), el('i'), el('i'));
+    const btn = el(
+      'button',
+      { type: 'button', class: 'sh-staff is-hold', id: 'sh-hold', 'aria-label': 'Staff: press and hold, or tap 3 times, to return to the till', 'aria-describedby': 'sh-staff-hint' },
+      el('span', { class: 'sh-staff-icon' }, ring, icon('lock')),
+      el('span', { class: 'sh-staff-l' }, el('b', {}, 'Staff'), el('small', { id: 'sh-staff-hint' }, 'Hold, or tap 3 times'), dots),
+    );
+    this.staff = new StaffGesture(btn, {
+      onProgress: ({ holding, taps }) => {
+        btn.classList.toggle('is-holding', holding);
+        btn.dataset.taps = String(taps);
+        Array.from(dots.children).forEach((d, i) => d.classList.toggle('on', i < taps));
+      },
+      onDone: () => {
+        btn.classList.add('is-done');
+        this.backToStaff();
+      },
     });
-    btn.addEventListener('keyup', (e) => {
-      if (e.key === 'Enter' || e.key === ' ') stop();
-    });
-    return el('span', { class: 'sh-hold-wrap' }, btn, hint);
+    return btn;
   }
 
   /* --- demo --- */
@@ -1422,27 +1749,26 @@ export class ShopApp {
   install(opener: Element): void {
     const k = this.installer.kind();
     if (k === 'prompt') void this.installer.prompt().then(() => this.refreshChrome());
-    else if (k === 'ios') {
-      const m = this.modals.install;
-      clear(m.body);
-      clear(m.foot);
-      const ipad = /iPad|Macintosh/.test(navigator.userAgent);
-      m.body.append(
-        el(
-          'ol',
-          { class: 'sh-iossteps' },
-          el('li', {}, el('span', { class: 'sh-iosicon' }, icon('share', 'sh-ic')), el('span', {}, 'Tap ', el('b', {}, 'Share'), ipad ? ' at the top right of Safari.' : ' in Safari. On newer iPhones it is under the ⋯ button.')),
-          el('li', {}, el('span', { class: 'sh-iosicon is-plus', 'aria-hidden': 'true' }, '+'), el('span', {}, 'Choose ', el('b', {}, 'Add to Home Screen'), '. Scroll the list if you do not see it.')),
-          el('li', {}, el('img', { class: 'sh-iosicon is-app', src: 'icons/icon-180.png', alt: '', width: '44', height: '44' }), el('span', {}, 'Tap ', el('b', {}, 'Add'), '. Open Shop from its icon: it runs full screen.')),
-        ),
-        el('p', { class: 'u-help' }, 'In Chrome on iPhone or iPad the Share button is in the address bar.'),
-      );
-      m.foot.append(
-        el('button', { type: 'button', class: 'u-btn alt sm', onclick: () => { this.deps.store.saveUi({ ...this.deps.store.loadUi(), installHidden: true }); m.close(); this.refreshChrome(); } }, 'Do not show again'),
-        el('button', { type: 'button', class: 'u-btn sm', onclick: () => m.close() }, 'Done'),
-      );
-      m.open(opener);
-    }
+    else openInstallSheet(this, opener);
+  }
+
+  /**
+   * The product page's "Install Shop" button opens the till with ?go=install: show the install sheet for this
+   * device. Browsers that offer their own prompt only allow it after a tap, so the sheet then carries an
+   * "Install Shop" button that triggers it (added as soon as the browser offers it). Installed already: nothing.
+   */
+  installFromLink(): void {
+    if (isStandalone() || this.installer.installed) return;
+    openInstallSheet(this, null);
+  }
+
+  /** The first time Shop opens from the home screen: a small "Installed" note. */
+  private installedNote(): void {
+    if (!isStandalone() || this.deps.store.loadUi().installedSeen) return;
+    this.deps.store.saveUi({ ...this.deps.store.loadUi(), installedSeen: true });
+    const note = el('div', { class: 'sh-toast', id: 'sh-installed', role: 'status' }, el('span', { class: 'sh-toast-ok', 'aria-hidden': 'true' }, '✓'), el('span', {}, el('b', {}, 'Installed. '), 'Shop now opens from your Home Screen.'), el('button', { type: 'button', class: 'sh-toast-x', 'aria-label': 'Close', onclick: () => note.remove() }, '×'));
+    this.app.append(note);
+    window.setTimeout(() => note.remove(), 7000);
   }
 
   /* --- settings --- */

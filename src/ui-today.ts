@@ -151,7 +151,7 @@ export function openDetails(app: ShopApp, id: string, opener: Element): void {
       el('button', { type: 'button', class: 'u-btn alt sm', onclick: () => { app.applyUpdates([{ saleId: s.id, event: { type: 'cancel', at: app.now() } }]); m.close(); app.render(); } }, 'Cancel sale'),
       el('button', { type: 'button', class: 'u-btn alt sm', id: 'sh-d-mark', onclick: () => { app.markPaid(s.id); m.close(); app.render(); } }, 'Mark as paid'),
     );
-    if (app.cfg.server && !app.demo) m.foot.append(el('button', { type: 'button', class: 'u-btn alt sm', onclick: () => { void app.checkNow(s.id).then(() => { m.close(); app.render(); }); } }, 'Check now'));
+    if (app.serverUrl() && !app.demo) m.foot.append(el('button', { type: 'button', class: 'u-btn alt sm', onclick: () => { void app.checkNow(s.id).then(() => { m.close(); app.render(); }); } }, 'Check now'));
     if (s.status === 'waiting' && !app.activeSale()) m.foot.append(el('button', { type: 'button', class: 'u-btn sm', onclick: () => { m.close(); app.activeId = s.id; app.view = 'till'; app.render(); } }, 'Show QR'));
   } else if (s.status === 'paid' || s.status === 'marked') {
     if (!s.refund) m.foot.append(el('button', { type: 'button', class: 'u-btn alt sm', id: 'sh-d-refund', onclick: (e) => app.guard('Enter the staff PIN to note a refund.', () => askRefund(app, s.id, e.currentTarget as Element), e.currentTarget as Element) }, 'Note a refund'));

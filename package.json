@@ -1,6 +1,6 @@
 {
   "name": "@dogejs/shop",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "DogeJS Shop: an installable point-of-sale app (PWA) for taking Dogecoin payments in person on a tablet or phone. Static files only.",
   "keywords": [
     "dogecoin",

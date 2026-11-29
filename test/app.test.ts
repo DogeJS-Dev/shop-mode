@@ -189,7 +189,7 @@ describe('the till (jsdom)', () => {
     expect(t.app.allSales()[0]?.status).toBe('paid');
     expect(t.$('#sh-paid-title').textContent).toBe('Paid');
     t.click('#sh-receipt');
-    expect(document.getElementById('sh-receipt')?.textContent).toContain('Flat white');
+    expect(document.getElementById('sh-receiptsheet')?.textContent).toContain('Flat white');
     t.click('#sh-rc-print');
     expect(t.prints[0]).toMatch(/^@page\{size:80mm \d+mm/);
     t.app.destroy();
@@ -269,6 +269,9 @@ describe('the till (jsdom)', () => {
     (document.getElementById('sh-addr') as HTMLInputElement).value = DEMO_ADDRESS;
     document.getElementById('sh-addr')?.dispatchEvent(new Event('input'));
     (document.getElementById('sh-start') as HTMLButtonElement).click();
+    // 0.4: setup ends with "Add your first items" (skippable)
+    expect(app.view).toBe('start');
+    (document.getElementById('sh-start-done') as HTMLButtonElement).click();
     expect(app.view).toBe('till');
     expect(document.getElementById('sh-store-note')?.textContent).toContain('not saving');
     app.destroy();

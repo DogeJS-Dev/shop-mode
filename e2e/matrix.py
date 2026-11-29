@@ -5,7 +5,7 @@ For every device class, both orientations, light and dark, in the browser and as
 navigator.standalone are overridden before the page loads), it checks:
   - no sideways scroll on the till, the sale screen and the customer screen;
   - Charge fully visible without scrolling (keypad view);
-  - keypad keys and bar buttons at least 48 x 48;
+  - keypad keys at least 44 px (0.4: they keep a fixed shape; see layout.py) and bar buttons at least 48 x 48;
   - the QR code size (>= 320 px on tablets in landscape, as large as the screen allows elsewhere);
   - safe-area padding declared with env() and viewport-fit=cover;
   - input text 16 px or more (no iOS zoom);
@@ -106,7 +106,7 @@ with sync_playwright() as p:
                             bad.append(f'{k} {rec[k]}>{W}')
                     if rec['docScroll'] > 0: bad.append('page scrolls vertically')
                     if not rec['chargeVisible']: bad.append('Charge not fully visible')
-                    if rec['minKey'] and min(rec['minKey']) < 48: bad.append(f'key {rec["minKey"]}')
+                    if rec['minKey'] and min(rec['minKey']) < 44: bad.append(f'key {rec["minKey"]}')  # 0.4: keys keep a 1.36 shape; 44 px is Apple's minimum (layout.py checks the full size matrix)
                     if rec['minBarBtn'] and min(rec['minBarBtn']) < 48: bad.append(f'bar button {rec["minBarBtn"]}')
                     if not rec['amountFits']: bad.append('amount clipped')
                     if not rec['safeArea'] or not rec['viewportFit']: bad.append('safe area')

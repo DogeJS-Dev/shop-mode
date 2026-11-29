@@ -1,7 +1,8 @@
 /** Settings (one dialog, grouped) and the quick items editor. */
 import type { ShopApp } from './app.js';
 import { hhmm } from './app.js';
-import { addressNetwork, formatTaxPercent, parseTaxPercent, SALE_TIMEOUTS, type Config, type SaleTimeout, type Theme } from './config.js';
+import { addressNetwork, DEFAULT_EXPLORER, DEFAULT_FOOTER, formatTaxPercent, parseTaxPercent, SALE_TIMEOUTS, validExplorer, type Config, type SaleTimeout, type Theme } from './config.js';
+import { chime, unlockAudio } from './sound.js';
 import { checkServer, type Source } from './detect.js';
 import { clear, el } from './dom.js';
 import { CURRENCY_LABEL, CURRENCY_SYMBOL, FIAT_CURRENCIES, formatScaled, isFiat, type Currency } from './money.js';
@@ -38,7 +39,8 @@ export function openSettings(app: ShopApp, opener: Element, focusId?: string): v
     const input = el('input', { type: 'checkbox', class: 'u-switch', id, role: 'switch', 'aria-labelledby': id + '-l', 'aria-describedby': id + '-d' });
     input.checked = on;
     input.addEventListener('change', () => change(input.checked));
-    return el('div', { class: 'u-set' }, el('div', {}, el('b', { id: id + '-l' }, title), el('small', { id: id + '-d' }, sub)), input);
+    // The whole row is the switch's label: a tap anywhere on it toggles (the switch itself is small).
+    return el('label', { class: 'u-set sh-swrow', for: id }, el('div', {}, el('b', { id: id + '-l' }, title), el('small', { id: id + '-d' }, sub)), input);
   };
 
   /* Shop */
@@ -88,6 +90,7 @@ export function openSettings(app: ShopApp, opener: Element, focusId?: string): v
       if (app.cfg.server) addrState.append(el('br'), `Check the server again below: it must serve the ${netLabel(net)}.`);
     }
     drawFree();
+    drawDetectState();
   });
 
   /* Quick items */
@@ -135,10 +138,11 @@ export function openSettings(app: ShopApp, opener: Element, focusId?: string): v
   const makeSrc = (url: string): Source => app.makeSourceFor(url, 8_000);
   const useServer = (url: string) => {
     if (isPublicService(url)) srvIn.value = '';
-    app.cfg = { ...app.cfg, server: url };
+    app.cfg = { ...app.cfg, server: url, serverChosen: true };
     app.resetSource();
     app.server = { state: 'ok', message: '' };
     save();
+    drawDetectState();
   };
   const check = async (url: string, apply: boolean): Promise<boolean> => {
     const v = validateServerUrl(url);
@@ -159,12 +163,13 @@ export function openSettings(app: ShopApp, opener: Element, focusId?: string): v
     return true;
   };
   const noServer = () => {
-    app.cfg = { ...app.cfg, server: '' };
+    app.cfg = { ...app.cfg, server: '', serverChosen: true };
     app.resetSource();
     app.server = { state: 'none', message: '' };
     save();
     clear(srvState);
     srvState.append('No server. You confirm each payment yourself.');
+    drawDetectState();
   };
   const srvBtn = el('button', { type: 'button', class: 'u-btn sm', id: 'sh-s-check', onclick: async () => {
     if (srvIn.value.trim() === '') return noServer();
@@ -188,8 +193,8 @@ export function openSettings(app: ShopApp, opener: Element, focusId?: string): v
     }
     freeHost.append(publicServiceRow({
       id: 'sh-s-free',
-      inUse: isPublicService(app.cfg.server),
-      probe: Boolean(app.cfg.address) && !isPublicService(app.cfg.server),
+      inUse: isPublicService(app.serverUrl()),
+      probe: Boolean(app.cfg.address) && !isPublicService(app.serverUrl()),
       check: async () => {
         const r = await checkServer(makeSrc(PUBLIC_SERVICE_URL), app.cfg.network);
         return r.ok ? { ok: true } : r;
@@ -203,9 +208,25 @@ export function openSettings(app: ShopApp, opener: Element, focusId?: string): v
     }));
   };
   drawFree();
+  // One sentence at the top of Payments: what happens now.
+  const detectState = el('p', { class: 'sh-detect-state', id: 'sh-s-detect-state', role: 'status', 'aria-live': 'polite' });
+  const drawDetectState = () => {
+    clear(detectState);
+    if (demo) return void detectState.append(el('span', { class: 'u-ok' }, 'Demo: payments are simulated.'));
+    const a = app.autoCheck();
+    const url = app.serverUrl();
+    if (a.on) detectState.append(el('span', { class: 'u-ok' }, isPublicService(url) ? 'On: payments are checked with a free public service, so the screens turn green by themselves.' : 'On: payments are checked with your server, so the screens turn green by themselves.'));
+    else detectState.append(el('span', { class: 'u-bad' }, `Automatic checking is off (${a.why}): you confirm each payment yourself with Mark as paid.`));
+  };
+  drawDetectState();
   const confSel = el('select', { id: 'sh-s-conf' });
-  for (const [v, label] of [[0, 'None: as soon as it is seen'], [1, '1 confirmation (about a minute)'], [3, '3 confirmations (a few minutes)']] as const) confSel.append(el('option', { value: String(v), selected: v === app.cfg.confirmations }, label));
+  for (const [v, label] of [[0, 'As soon as the payment is seen'], [1, 'After 1 confirmation, about a minute (recommended)'], [3, 'After 3 confirmations, a few minutes']] as const) confSel.append(el('option', { value: String(v), selected: v === app.cfg.confirmations }, label));
   confSel.addEventListener('change', () => set({ confirmations: Number(confSel.value) as 0 | 1 | 3 }));
+  const chimeSw = sw('sh-s-chime', 'Chime when paid', 'A short sound on this device when a payment is detected. The screen turns green either way.', app.cfg.chime, (v) => {
+    set({ chime: v });
+    unlockAudio();
+    if (v) (app.deps.chime ?? chime)();
+  });
   const toSel = el('select', { id: 'sh-s-timeout' });
   for (const v of SALE_TIMEOUTS) toSel.append(el('option', { value: String(v), selected: v === app.cfg.saleTimeoutMin }, `${v} minutes`));
   toSel.addEventListener('change', () => set({ saleTimeoutMin: Number(toSel.value) as SaleTimeout }));
@@ -253,6 +274,26 @@ export function openSettings(app: ShopApp, opener: Element, focusId?: string): v
   /* Receipts and look */
   const paperSel = el('select', { id: 'sh-s-paper' }, el('option', { value: '80mm', selected: app.cfg.paper === '80mm' }, '80 mm receipt roll'), el('option', { value: 'a4', selected: app.cfg.paper === 'a4' }, 'A4 or Letter paper'));
   paperSel.addEventListener('change', () => set({ paper: paperSel.value === 'a4' ? 'a4' : '80mm' }));
+  const rLine = el('input', { type: 'text', id: 'sh-s-rline', maxlength: '80', autocomplete: 'off', placeholder: '12 High Street · corner.cafe' });
+  rLine.value = app.cfg.receiptLine;
+  rLine.addEventListener('input', () => set({ receiptLine: rLine.value.trim().slice(0, 80) }));
+  const rFoot = el('input', { type: 'text', id: 'sh-s-rfoot', maxlength: '80', autocomplete: 'off', placeholder: DEFAULT_FOOTER });
+  rFoot.value = app.cfg.receiptFooter;
+  rFoot.addEventListener('input', () => set({ receiptFooter: rFoot.value.trim().slice(0, 80) }));
+  const rExp = el('input', { type: 'text', id: 'sh-s-explorer', maxlength: '200', autocomplete: 'off', autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false', placeholder: DEFAULT_EXPLORER, 'aria-describedby': 'sh-s-explorer-state' });
+  rExp.value = app.cfg.explorer;
+  const rExpState = el('p', { class: 'u-help', id: 'sh-s-explorer-state', role: 'status', 'aria-live': 'polite' }, 'Receipts show a small QR code to this page. {txid} is replaced by the transaction. Empty: no link.');
+  rExp.addEventListener('input', () => {
+    const v = rExp.value.trim();
+    if (v === '' || validExplorer(v)) {
+      set({ explorer: v });
+      rExpState.textContent = v === '' ? 'No transaction link or QR code on receipts.' : 'Receipts show a small QR code to this page. {txid} is replaced by the transaction.';
+      rExpState.className = 'u-help';
+    } else {
+      rExpState.textContent = 'Use an https address containing {txid}, such as ' + DEFAULT_EXPLORER;
+      rExpState.className = 'u-help u-bad';
+    }
+  });
   const themeSel = el('select', { id: 'sh-s-theme' });
   for (const [v, label] of [['auto', 'Match this device'], ['light', 'Light'], ['dark', 'Dark (for dim shops)']] as const) themeSel.append(el('option', { value: v, selected: app.cfg.theme === v }, label));
   themeSel.addEventListener('change', () => {
@@ -327,29 +368,53 @@ export function openSettings(app: ShopApp, opener: Element, focusId?: string): v
   );
 
   m.body.append(
-    el('nav', { class: 'sh-s-nav', 'aria-label': 'Settings sections' }, ...[['sh-s-shop', 'Shop'], ['sh-s-sell', 'Selling'], ['sh-s-detect', 'Payments'], ['sh-s-rategroup', 'Rate'], ['sh-s-lockgroup', 'PIN'], ['sh-s-device', 'Data']].map(([id, t]) => el('a', { href: '#' + id, class: 'sh-s-jump', onclick: (e) => { e.preventDefault(); document.getElementById(id as string)?.scrollIntoView({ block: 'start' }); } }, t as string))),
+    el('nav', { class: 'sh-s-nav', 'aria-label': 'Settings sections' }, ...[['sh-s-shop', 'Shop'], ['sh-s-detect', 'Payments'], ['sh-s-sell', 'Selling'], ['sh-s-receipts', 'Receipts'], ['sh-s-lockgroup', 'PIN'], ['sh-s-device', 'Data']].map(([id, t]) => el('a', { href: '#' + id, class: 'sh-s-jump', onclick: (e) => { e.preventDefault(); document.getElementById(id as string)?.scrollIntoView({ block: 'start' }); } }, t as string))),
     group('sh-s-shop', 'Shop', el('label', { for: 'sh-s-name' }, 'Shop name'), nameIn, el('label', { for: 'sh-s-cur' }, 'Prices in'), curSel, el('label', { for: 'sh-s-addr' }, 'Your Dogecoin address'), addrIn, addrState),
+    group(
+      'sh-s-detect',
+      'Payments',
+      detectState,
+      freeHost,
+      el('div', { class: 'u-set' }, el('div', {}, el('b', {}, el('label', { for: 'sh-s-conf' }, 'The screen turns green')), el('small', {}, 'Recommended: after 1 confirmation. Until then the customer sees "Payment seen, confirming…".')), confSel),
+      el(
+        'details',
+        { class: 'sh-s-more', id: 'sh-s-conf-why' },
+        el('summary', {}, 'Why 1 confirmation?'),
+        el('p', { class: 'u-help' }, 'A payment is "seen" a few seconds after the customer sends it, but until a block includes it the sender can still replace it with another transaction, so "seen" can turn out not to be paid. Dogecoin makes a block about every minute, and one block makes that very hard: a short wait that suits a counter. For a few dollars "As soon as seen" is faster with a small risk; for large amounts choose 3 confirmations. Mark as paid always works if you have checked your wallet yourself.'),
+      ),
+      chimeSw,
+      el(
+        'details',
+        { class: 'sh-s-more', id: 'sh-s-ownserver' },
+        el('summary', {}, 'Use your own server'),
+        el('p', { class: 'u-help' }, 'An Esplora-style server of your own replaces the free service (needed for the test network).'),
+        el('label', { for: 'sh-s-server' }, 'Server address'),
+        el('div', { class: 'u-row ap-nowrap' }, srvIn, srvBtn),
+        srvState,
+        el('div', { class: 'u-row' }, commBtn),
+        comm,
+        el('div', { class: 'u-set' }, el('div', {}, el('b', {}, el('label', { for: 'sh-s-timeout' }, 'A sale waits')), el('small', {}, 'Then it shows Expired and checking stops. Check now and Mark as paid still work.')), toSel),
+        el('p', { class: 'u-help' }, 'The till checks as a sale starts, every 15 seconds for 2 minutes, then every 30 seconds. With the free service it uses at most 80 of its 100 requests an hour and 800 a day, slowing to once a minute when busy. Each sale adds a few koinu to its amount so two sales can be told apart.'),
+      ),
+    ),
     group(
       'sh-s-sell',
       'Selling',
-      el('div', { class: 'u-set' }, el('div', {}, el('b', {}, 'Quick items'), itemsLine), el('button', { type: 'button', class: 'u-btn alt sm', id: 'sh-s-items', onclick: () => openItems(app, () => drawItemsLine()) }, 'Edit items')),
+      el('div', { class: 'u-set' }, el('div', {}, el('b', {}, 'Items'), itemsLine), el('button', { type: 'button', class: 'u-btn alt sm', id: 'sh-s-items', onclick: () => openItems(app, () => drawItemsLine()) }, 'Edit items')),
       el('div', { class: 'u-set' }, el('div', {}, el('b', {}, el('label', { for: 'sh-s-tax' }, 'Sales tax (%)')), taxState), el('div', { class: 'sh-taxrow' }, taxIn, taxMode)),
       sw('sh-s-tips', 'Ask for a tip', 'The customer screen offers no tip, 10%, 15%, 20% or another amount before the QR code.', app.cfg.tips, (v) => set({ tips: v })),
-      el('div', { class: 'u-set' }, el('div', {}, el('b', {}, el('label', { for: 'sh-s-paper' }, 'Receipt paper')), el('small', {}, 'Receipts and the day summary print to fit it.')), paperSel),
     ),
     group(
-      'sh-s-detect',
-      'Payment detection',
-      el('p', { class: 'u-help' }, 'A server tells the till when a payment arrives. Without one, the till still works: check your wallet and tap Mark as paid.'),
-      freeHost,
-      el('label', { for: 'sh-s-server' }, 'Your own server'),
-      el('div', { class: 'u-row ap-nowrap' }, srvIn, srvBtn),
-      srvState,
-      el('div', { class: 'u-row' }, commBtn),
-      comm,
-      el('div', { class: 'u-set' }, el('div', {}, el('b', {}, el('label', { for: 'sh-s-conf' }, 'Confirmations required')), el('small', {}, 'Wait for this many blocks before Paid.')), confSel),
-      el('div', { class: 'u-set' }, el('div', {}, el('b', {}, el('label', { for: 'sh-s-timeout' }, 'A sale waits')), el('small', {}, 'Then it shows Expired and checking stops. Check now and Mark as paid still work.')), toSel),
-      el('p', { class: 'u-help' }, 'The till checks as a sale starts, every 15 seconds for 2 minutes, then every 30 seconds. With the free service it uses at most 80 of its 100 requests an hour and 800 a day, slowing to once a minute when busy. Each sale adds a few koinu to its amount so two sales can be told apart.'),
+      'sh-s-receipts',
+      'Receipts',
+      el('div', { class: 'u-set' }, el('div', {}, el('b', {}, el('label', { for: 'sh-s-paper' }, 'Receipt paper')), el('small', {}, 'Receipts and the day summary print to fit it.')), paperSel),
+      el('label', { for: 'sh-s-rline' }, 'Line under the shop name ', el('span', { class: 'sh-opt' }, 'optional')),
+      rLine,
+      el('label', { for: 'sh-s-rfoot' }, 'Last line'),
+      rFoot,
+      el('label', { for: 'sh-s-explorer' }, 'Transaction link'),
+      rExp,
+      rExpState,
     ),
     group('sh-s-rategroup', 'Exchange rate', rateWrap),
     group('sh-s-look', 'Appearance', el('div', { class: 'u-set' }, el('div', {}, el('b', {}, el('label', { for: 'sh-s-theme' }, 'Theme')), el('small', {}, 'Dark is easier on the eyes in a dim shop.')), themeSel)),

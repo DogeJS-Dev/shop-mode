@@ -1,16 +1,25 @@
 /** Receipts, the day summary and the counter sign: shown in a dialog, printed on an 80 mm roll or A4, shared as text. */
 import type { ShopApp } from './app.js';
 import { fullTime, hhmm, dayName } from './app.js';
-import { clear, copyText, el, flashButton, put } from './dom.js';
+import { clear, copyText, copyWithFlash, el, flashButton, put } from './dom.js';
 import { receiptOf, receiptText, type Receipt } from './receipt.js';
 import { closeDayLines, type DayReport } from './history.js';
 import { buildPaymentLink } from './uri.js';
 import { qrSvg } from './qr.js';
 
-/** The receipt as markup (the dialog preview and the printout use the same). */
-export function receiptNode(r: Receipt): HTMLElement {
-  const box = el('div', { class: 'rc' });
-  box.append(el('p', { class: 'rc-shop' }, r.shop), el('p', { class: 'rc-time' }, fullTime(r.time)));
+const CHECK_SVG = '<svg viewBox="0 0 20 20" aria-hidden="true" focusable="false"><circle cx="10" cy="10" r="10" fill="#1E9E5A"/><path d="M5.5 10.4l3 3 6-6.6" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+/**
+ * The receipt as markup (the dialog preview and the printouts use the same; `screen` adds the Copy button).
+ * Layout: shop name and line; date, time and sale number; items with quantities and aligned prices; subtotal,
+ * tax, tip; the total in the shop's currency and in DOGE with the rate; the status with a green check; the
+ * shortened transaction with a small QR code to its explorer page; the note; the owner's last line.
+ */
+export function receiptNode(r: Receipt, opts: { screen?: boolean } = {}): HTMLElement {
+  const box = el('div', { class: 'rc' + (r.status.kind === 'paid' || r.status.kind === 'marked' ? ' is-paid' : '') });
+  box.append(el('p', { class: 'rc-shop' }, r.shop));
+  if (r.line) box.append(el('p', { class: 'rc-line' }, r.line));
+  box.append(el('p', { class: 'rc-time' }, el('span', {}, fullTime(r.time)), el('span', {}, 'Sale ' + r.ref)));
   if (r.items.length) {
     const t = el('table', { class: 'rc-items' });
     for (const i of r.items) {
@@ -19,13 +28,39 @@ export function receiptNode(r: Receipt): HTMLElement {
     box.append(t);
   }
   const sums = el('table', { class: 'rc-sums' });
-  for (const s of r.sums) sums.append(el('tr', { class: s.strong ? 'rc-total' : '' }, el('td', {}, s.label), el('td', {}, s.value)));
+  for (const s of r.sums) {
+    if (s.strong) continue;
+    sums.append(el('tr', {}, el('td', {}, s.label), el('td', {}, s.value)));
+  }
+  sums.append(el('tr', { class: 'rc-total' }, el('td', {}, 'Total'), el('td', {}, r.total)));
   box.append(sums);
-  const facts = el('dl', { class: 'rc-facts' });
-  for (const f of r.facts) facts.append(el('div', {}, el('dt', {}, f.label), el('dd', { class: /^[0-9a-f]{64}/.test(f.value) ? 'rc-mono' : '' }, f.value)));
-  box.append(facts);
+  if (r.doge !== r.total || r.rate) box.append(el('p', { class: 'rc-doge' }, el('b', {}, r.doge), r.rate ? el('span', {}, 'at ' + r.rate) : null));
+  const st = el('p', { class: 'rc-status is-' + r.status.kind });
+  if (r.status.kind === 'paid' || r.status.kind === 'marked') {
+    const ic = el('span', { class: 'rc-check' });
+    ic.innerHTML = CHECK_SVG;
+    st.append(ic);
+  }
+  st.append(el('span', {}, r.status.text));
+  box.append(st);
+  if (r.txid) {
+    const tx = el('div', { class: 'rc-tx' });
+    const txt = el('div', { class: 'rc-tx-t' }, el('small', {}, r.txids.length > 1 ? `Transaction (1 of ${r.txids.length})` : 'Transaction'), el('span', { class: 'rc-mono', title: r.txid }, r.txShort));
+    if (opts.screen) {
+      const copy = el('button', { type: 'button', class: 'ap-textbtn rc-copy', id: 'sh-rc-copytx', onclick: (e) => void copyWithFlash(e.currentTarget as HTMLElement, r.txid) }, 'Copy');
+      txt.append(copy);
+    }
+    tx.append(txt);
+    if (r.explorer) {
+      const q = el('a', { class: 'rc-qr', href: r.explorer, target: '_blank', rel: 'noopener', 'aria-label': 'Open the transaction on the block explorer' });
+      q.innerHTML = qrSvg(r.explorer, 'QR code: the transaction on the block explorer');
+      tx.append(q);
+    }
+    box.append(tx);
+  }
+  if (r.network === 'testnet') box.append(el('p', { class: 'rc-small' }, r.demo ? 'Demo sale on the test network' : 'Test network'));
   if (r.note) box.append(el('p', { class: 'rc-note' }, r.note));
-  box.append(el('p', { class: 'rc-foot' }, r.demo ? 'Demo sale on the test network' : 'Paid with Dogecoin. Thank you!'));
+  if (r.footer) box.append(el('p', { class: 'rc-foot' }, r.footer));
   return box;
 }
 
@@ -57,11 +92,11 @@ export function printNode(app: ShopApp, kind: '80mm' | 'a4' | 'a5', node: HTMLEl
 export function openReceipt(app: ShopApp, id: string, opener: Element | null): void {
   const s = app.allSales().find((x) => x.id === id);
   if (!s) return;
-  const r = receiptOf(s, app.cfg.shopName);
+  const r = receiptOf(s, app.demo ? { ...app.cfg, explorer: '' } : app.cfg);
   const m = app.modals.receipt;
   clear(m.body);
   clear(m.foot);
-  m.body.append(el('div', { class: 'rc-paper' }, receiptNode(r)));
+  m.body.append(el('div', { class: 'rc-paper' }, receiptNode(r, { screen: true })));
   const text = receiptText(r, fullTime);
   const canShare = typeof navigator !== 'undefined' && 'share' in navigator;
   const shareBtn = el('button', { type: 'button', class: 'u-btn alt sm', id: 'sh-rc-share', onclick: async () => {

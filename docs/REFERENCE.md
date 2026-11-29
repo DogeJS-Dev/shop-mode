@@ -39,11 +39,20 @@ Money is always integer koinu (`bigint`), fiat amounts are integer cents, rates 
 
 ## How payments are detected
 
-Each sale asks for an exact amount: a tag of 1 to 99 koinu (widened up to 9999 when needed) makes two open sales differ. The till reads the address's recent transactions through a server: the free public service (BlockCypher, main network only, opt-in in Settings) or your own Esplora-style server, after checking its network. Without a server the seller confirms in their wallet and taps Mark as paid.
+Each sale asks for an exact amount: a tag of 1 to 99 koinu (widened up to 9999 when needed) makes two open sales differ. The till reads the address's recent transactions through a server: for a main network address the free public service (BlockCypher) is on from the first run, or your own Esplora-style server, after checking its network. The till says in one line above Charge whether payments are checked by themselves; when they cannot be (test network without a server, offline, the hourly allowance used up) it says so before the sale and the seller confirms in their wallet and taps Mark as paid.
+
+When the screen turns green: by default after 1 confirmation (about a minute on Dogecoin). Until then the customer sees "Payment seen, confirming…". "As soon as seen" is faster but a payment that is only seen can still be replaced by the sender; 3 confirmations suit large amounts.
 
 Schedule for a waiting sale: one check as the sale starts (it also notes what was already on the address), every 15 s for 2 minutes, then every 30 s until the sale times out (15 minutes by default). A seen payment is checked every 30 s for its confirmations, for up to an hour. One check is one request; the chain tip (a second request, cached for a minute) is asked for only when a matching payment is confirmed.
 
 The free service allows 100 requests an hour and 1000 a day per connection, shared by every DogeJS page. The till keeps its own sliding log and never uses more than 80 in any rolling hour or 800 in any rolling day; after 60 in an hour it slows to one check a minute, and "Check now" may use 10 more. An unpaid 15-minute sale costs 35 checks; a sale paid within a minute about 5 to 8. So about ten paid sales an hour are detected at full speed; busier tills slow down and then pause until the hour frees up, and Mark as paid always works. These limits are enforced in `poll-plan.ts` and proven by tests that run back-to-back sales for a simulated day.
+
+## On an iPad at the counter
+
+- **Back from the customer screen**: the Staff control in the top corner. Hold it for a second (a ring fills) or tap it 3 times; with a staff PIN, tap it and enter the PIN. The back gesture and a reload also return to the till with the sale kept.
+- **Items**: "+ Add item" is the first tile; "Edit items" (or press and hold a tile) to rename, re-price, recolour, reorder or delete.
+- **Install**: "Install Shop" on the first screen and in the bar; on iPad: Share (top right of Safari), Add to Home Screen, Add.
+- **Receipts**: on screen, 80 mm roll, A4 and Share, with a QR code to the transaction on a block explorer (template in Settings).
 
 ## API overview
 
@@ -74,15 +83,18 @@ Real captures of the demo on the test network (made with `e2e/capture.py` and `e
 ## Tests
 
 ```sh
-npm test          # 91 unit and jsdom tests
+npm test          # 119 unit and jsdom tests
 npm run typecheck
 python3 shop-mode/e2e/matrix.py PORT   # device matrix in headless Chrome (strict server on PORT)
+python3 shop-mode/e2e/layout.py PORT [OUT]  # 49 real iPad/phone viewport sizes: keypad shape, overlaps, Charge
+python3 shop-mode/e2e/touch.py PORT [OUT]   # touch on iPad and iPhone profiles: Staff control, PIN, items, install
 python3 shop-mode/e2e/pwa.py PORT SPARE_PORT
+python3 shop-mode/site/icons.py        # redraws every icon size and launch image from one vector
 ```
 
 ## Status
 
-Version 0.3.0, not published to npm. Tested with unit tests and in headless Chrome against simulated and fake servers. It has not been installed on a real iPad or iPhone, used with a real receipt printer, or used with a real payment. Without a server the seller confirms each payment in their own wallet.
+Version 0.4.0, not published to npm. Tested with unit tests and in headless Chrome against simulated and fake servers. It has not been installed on a real iPad or iPhone, used with a real receipt printer, or used with a real payment. Without a server the seller confirms each payment in their own wallet.
 
 ## Licence
 

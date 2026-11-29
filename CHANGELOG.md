@@ -2,6 +2,34 @@
 
 Nothing has been published to npm yet, so 0.1.0 is not a published release. The date is when the first version was built.
 
+## 0.4.0 (2026-11-29)
+
+Fixes from the owner's first use on a real iPad.
+
+### Changed
+- **The way back from the customer screen cannot fail on touch screens.** The quiet "Hold" button became a visible **Staff** control in the top corner. Without a staff PIN it says "Hold, or tap 3 times": a press and hold fills a ring in about a second, or three taps in a row return. Built on Pointer Events (Touch Events where those are missing), never mouse events; the control has `touch-action: none`, no iOS callout, no text selection, captures the pointer, ignores finger movement under 24 px, counts a press the system cancels (`pointercancel`) as a tap, and swallows the click of the lifted finger so it cannot press whatever the till shows under it. With a PIN, tapping Staff asks for it. Safety net: the back gesture returns to the till, and a reload always opens the staff view on the same sale (the sale in progress, the cart, the typed amount and the note are kept in `dogejs.shop.session`).
+- **Payment checking is on by default** for a main network address: the free public service checks each sale from the first run (no "Use this" any more), within the same budget (80 requests an hour, 800 a day). The till says so in one line above Charge ("Payments are checked with a free public service. Change"); when checking is not possible (test network without a server, offline, allowance used up, server problem) it says "Automatic checking is off: you will confirm payments yourself (why)" before the sale starts, and Mark as paid becomes the main button. Tills from 0.3 that never chose a server start using it too; "Stop using it" in Settings is remembered (new `serverChosen` setting).
+- The customer screen shows "Waiting for payment…" with a calm pulse, "Payment seen, confirming…" once the payment is seen, and says "This screen turns green by itself when your payment arrives." (or, without checking, "When you have paid, show your wallet at the counter."). The till and the customer screen turn green together; an optional chime (Settings, off by default) and a short vibration where the device has one.
+- When the screen turns green is the "The screen turns green" setting (was "Confirmations required"): after 1 confirmation stays the default, with the reason in Settings ("Why 1 confirmation?").
+- **Keypad**: keys keep one shape (1.36 wide to 1 high), equal gaps and at most 128 px wide; the till measures the space it has and centres the block, with the amount display above it at the same width. Spare space goes around the keypad (and to the items on tall screens), never into stretched keys. Tall tablets (900 px and up) show items above the keypad; shorter screens use the Keypad/Items tabs. Short phones get a slimmer bar and Charge so the keys stay comfortable.
+- **Receipts redesigned**: shop name and an optional line under it, date and time with a short sale number, items with quantities and aligned prices (tabular digits), subtotal, tax, tip, the total in the shop's currency and in DOGE with the rate, the status with a green check, the transaction shortened with Copy and a small QR code to its block explorer page, the note, and the owner's last line ("Thank you!"). Same layout on screen, on an 80 mm roll and on A4; the shared text is readable in any font.
+- Settings: Payments come right after Shop; your own server, community servers and the sale timeout moved into "Use your own server"; a new Receipts group. Every switch row is tappable as a whole.
+- `receiptOf(sale, shop)` takes the shop's settings (a plain name still works) and returns the new fields (`line`, `ref`, `total`, `doge`, `rate`, `status`, `txid`, `txShort`, `explorer`, `footer`); `facts` is kept for 0.3 callers.
+
+### Added
+- **Items are obvious**: the first tile of the Items grid is "+ Add item" and the grid has an "Edit items" button. Adding asks for name, price and a colour from seven large swatches. Edit mode: tap a tile to rename, re-price, recolour or delete it (two taps), ‹ › to reorder; press and hold a tile does the same. The first-run setup ends with "Add your first items" (Step 2 of 2, skippable) with three suggestions (Coffee, Tea, Cake in the shop's currency) to add or dismiss, and "+ Add your own item". Empty grid: one line, "No items yet: add what you sell, then tap it to build a sale."
+- **A new Shop icon**: a striped shop awning over a Dogecoin coin on DogeJS yellow (chosen from three candidates compared at 60, 120 and 180 px on light and dark wallpapers). Same file names; new sizes `icon-167.png`, `icon-152.png`, `icon-120.png` (Apple touch) and `icon-16.png`; launch images redrawn. `site/icons.py` makes them all from one vector.
+- **Install Shop**: a card with the real icon on the first screen and an "Install Shop" button in the bar (icon only on phones). It triggers the browser's prompt where there is one; otherwise an illustrated sheet with the exact steps for the device: Safari on iPad (Share at the top right), Safari on iPhone (Share at the bottom; from Safari 26, ⋯ at the bottom right, then Share), Chrome on iOS, Android browsers. Hidden once installed; the first open from the home screen shows "Installed". `?go=install` (the product page's button) opens it.
+- The on-screen keyboard never covers the field being edited: dialogs size themselves to the visible area and a focused field is scrolled into view.
+- Receipt settings: a line under the shop name, the last line, and the transaction link template (default `https://dogechain.com/tx/{txid}`, checked to answer on 2026-11-29; empty for none; main network only).
+- `e2e/layout.py` (49 real viewport sizes: iPad Safari with bars, installed, Split View, Stage Manager-like, phones both ways; key shape, gaps, centring, overlaps, Charge, customer view) and `e2e/touch.py` (iPad and iPhone profiles, browser and installed: taps, long press with movement, pointercancel, PIN, back, reload, items, install, 44 px touch targets).
+- Tests: 91 to 119.
+
+### Fixed
+- The Receipt button and the receipt dialog had the same id (`sh-receipt`); the dialog is now `sh-receiptsheet`.
+- Buttons and links under 44 px on touch screens (Settings section links, text buttons such as Change, Check now, Copy payment link).
+- Long item names were broken mid-word ("Sandwic h"); the quantity badge sits on the tile's corner.
+
 ## 0.3.0 (2026-11-28)
 
 Shop becomes an app a shop can put on an iPad at the counter.

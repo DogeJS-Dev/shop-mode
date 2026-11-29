@@ -19,7 +19,39 @@ export const KEYS = {
   items: 'dogejs.shop.items',
   polls: 'dogejs.shop.polls',
   ui: 'dogejs.shop.ui',
+  /** 0.4: the sale in progress (cart, typed amount, the open sale), so a reload comes back to it. */
+  session: 'dogejs.shop.session',
 } as const;
+
+/** What a reload brings back: the cart, the typed amount and note, the open sale, a tip being chosen. */
+export interface Session {
+  activeId: string | null;
+  entry: string;
+  note: string;
+  cart: { currency: string; lines: { key: string; itemId?: string; name: string; unit: string; qty: number }[] };
+  pending: { currency: string; lines: { name: string; qty: number; unit: string }[]; subtotal: string; note: string } | null;
+  /** When it was saved (ms). Older than 12 hours: ignored. */
+  at: number;
+}
+
+function isSession(v: unknown): v is Session {
+  if (!v || typeof v !== 'object') return false;
+  const s = v as Record<string, unknown>;
+  const lineOk = (l: unknown) => {
+    const o = l as Record<string, unknown> | null;
+    return !!o && typeof o.name === 'string' && o.name.length <= 60 && typeof o.qty === 'number' && Number.isInteger(o.qty) && o.qty >= 1 && o.qty <= 999 && typeof o.unit === 'string' && DIGITS.test(o.unit);
+  };
+  const cart = s.cart as Record<string, unknown> | null;
+  if (!(s.activeId === null || (typeof s.activeId === 'string' && s.activeId.length <= 40))) return false;
+  if (typeof s.entry !== 'string' || !/^[0-9.]{0,24}$/.test(s.entry) || typeof s.note !== 'string' || typeof s.at !== 'number') return false;
+  if (!cart || !isCurrency(cart.currency) || !Array.isArray(cart.lines) || cart.lines.length > 60) return false;
+  if (!(cart.lines as unknown[]).every((l) => lineOk(l) && typeof (l as Record<string, unknown>).key === 'string')) return false;
+  const p = s.pending as Record<string, unknown> | null;
+  if (p !== null) {
+    if (!p || !isCurrency(p.currency) || !Array.isArray(p.lines) || !(p.lines as unknown[]).every(lineOk) || typeof p.subtotal !== 'string' || !DIGITS.test(p.subtotal) || typeof p.note !== 'string') return false;
+  }
+  return true;
+}
 export const MAX_SALES = 2000;
 
 const DIGITS = /^\d{1,20}$/;
@@ -65,6 +97,8 @@ export function isSale(v: unknown): v is Sale {
 export interface UiFlags {
   /** The person closed the install hint. */
   installHidden?: boolean;
+  /** The "Installed" note was shown the first time Shop opened from the home screen. */
+  installedSeen?: boolean;
 }
 
 /**
@@ -135,10 +169,23 @@ export class Store {
   }
   loadUi(): UiFlags {
     const v = this.parse(KEYS.ui) as Record<string, unknown> | null;
-    return v && typeof v === 'object' && v.installHidden === true ? { installHidden: true } : {};
+    const f: UiFlags = {};
+    if (v && typeof v === 'object') {
+      if (v.installHidden === true) f.installHidden = true;
+      if (v.installedSeen === true) f.installedSeen = true;
+    }
+    return f;
   }
   saveUi(f: UiFlags): boolean {
     return this.write(KEYS.ui, JSON.stringify(f));
+  }
+  loadSession(now: number): Session | null {
+    const v = this.parse(KEYS.session);
+    if (!isSession(v) || now - v.at > 12 * 3600_000 || v.at > now + 60_000) return null;
+    return v;
+  }
+  saveSession(s: Session): boolean {
+    return this.write(KEYS.session, JSON.stringify(s));
   }
   /** The request log of the free service's allowance (see poll-plan.ts). */
   ledgerStore(): { get(): string | null; set(v: string): void } {

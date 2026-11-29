@@ -40,11 +40,16 @@ export class Installer {
       this.onChange();
     });
   }
-  /** What to offer: the browser's own prompt, the iOS "Add to Home Screen" steps, or nothing. */
-  kind(): 'prompt' | 'ios' | null {
+  /**
+   * What to offer: the browser's own prompt, the iOS "Add to Home Screen" steps, the menu steps for Android
+   * browsers that have not offered their prompt (yet), or nothing (installed already, or a desktop browser
+   * without an install prompt).
+   */
+  kind(): 'prompt' | 'ios' | 'manual' | null {
     if (this.installed || isStandalone()) return null;
     if (this.ev) return 'prompt';
     if (isIos()) return 'ios';
+    if (typeof navigator !== 'undefined' && /Android/.test(navigator.userAgent)) return 'manual';
     return null;
   }
   async prompt(): Promise<boolean> {
