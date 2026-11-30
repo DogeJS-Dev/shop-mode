@@ -3,8 +3,10 @@ export { addressNetwork, addressHint } from '../shared/address.js';
 import { validateServerUrl } from './servers.js';
 import { isCurrency, type Currency, isFiat, type FiatCurrency } from './money.js';
 import { PUBLIC_SERVICE_URL } from '../shared/public-service.js';
+import { NO_STAFF, sanitizeStaff, type StaffSettings } from './people.js';
 
 import type { Network } from '../shared/servers.js';
+import { t } from './i18n.js';
 export type { Network };
 
 /** A hashed 4-digit staff PIN (PBKDF2-SHA256). A convenience lock, not a security boundary. */
@@ -57,11 +59,36 @@ export interface Config {
   receiptLine: string;
   /** The last line of every receipt. */
   receiptFooter: string;
+  /* 0.5.0 */
+  /** Seconds after Paid before the till starts a fresh sale by itself (0 = stay until New sale). */
+  autoNewSec: AutoNew;
+  /** Price buffer in basis points added to the DOGE amount of fiat sales (0 = off). */
+  bufferBp: Buffer;
+  /** Larger text on the till and the customer screen. */
+  bigText: boolean;
+  /** Stronger borders and text colours. */
+  contrast: boolean;
+  /* 0.6.0 */
+  /** Named staff and roles (off by default). */
+  staff: StaffSettings;
+  /** Days between backup reminders (0 = never remind). */
+  backupEvery: BackupEvery;
 }
+
+/** Choices for backup reminders: every day, 3 days, week (default), 2 weeks, never. */
+export const BACKUP_EVERY = [1, 3, 7, 14, 0] as const;
+export type BackupEvery = (typeof BACKUP_EVERY)[number];
+
+/** Choices for "Start the next sale": off, or after 5, 8 or 15 seconds. */
+export const AUTO_NEW = [0, 5, 8, 15] as const;
+export type AutoNew = (typeof AUTO_NEW)[number];
+/** Choices for the price buffer: off, 0.5%, 1%, 2% (basis points). */
+export const BUFFER_BP = [0, 50, 100, 200] as const;
+export type Buffer = (typeof BUFFER_BP)[number];
 
 /** Verified 2026-11-29: https://dogechain.com/tx/<txid> answers 200 with the transaction page (dogechain.info redirects there). */
 export const DEFAULT_EXPLORER = 'https://dogechain.com/tx/{txid}';
-export const DEFAULT_FOOTER = 'Thank you!';
+export const DEFAULT_FOOTER = t('config.thankYou');
 
 export const DEFAULT_CONFIG: Config = {
   version: 2,
@@ -84,6 +111,12 @@ export const DEFAULT_CONFIG: Config = {
   explorer: DEFAULT_EXPLORER,
   receiptLine: '',
   receiptFooter: DEFAULT_FOOTER,
+  autoNewSec: 8,
+  bufferBp: 0,
+  bigText: false,
+  contrast: false,
+  staff: NO_STAFF,
+  backupEvery: 7,
 };
 
 /**
@@ -97,10 +130,10 @@ export function effectiveServer(c: Pick<Config, 'server' | 'serverChosen' | 'net
 }
 
 /** An explorer template is an https URL containing {txid}. */
-export function validExplorer(t: string): boolean {
-  if (!t.includes('{txid}')) return false;
+export function validExplorer(tv: string): boolean {
+  if (!tv.includes('{txid}')) return false;
   try {
-    const u = new URL(t.replace('{txid}', '0'.repeat(64)));
+    const u = new URL(tv.replace('{txid}', '0'.repeat(64)));
     return u.protocol === 'https:';
   } catch {
     return false;
@@ -126,7 +159,7 @@ function isHex(v: unknown, min: number, max: number): v is string {
  * fields they lack get the defaults (a saved theme stays as it was).
  */
 export function sanitizeConfig(raw: unknown): Config {
-  const c: Config = { ...DEFAULT_CONFIG, manualRates: {} };
+  const c: Config = { ...DEFAULT_CONFIG, manualRates: {}, staff: { ...NO_STAFF, people: [] } };
   if (!raw || typeof raw !== 'object') return c;
   const r = raw as Record<string, unknown>;
   if (typeof r.address === 'string') {
@@ -165,6 +198,12 @@ export function sanitizeConfig(raw: unknown): Config {
   if (typeof r.explorer === 'string' && (r.explorer === '' || (r.explorer.length <= 200 && validExplorer(r.explorer)))) c.explorer = r.explorer;
   if (typeof r.receiptLine === 'string') c.receiptLine = r.receiptLine.trim().slice(0, 80);
   if (typeof r.receiptFooter === 'string') c.receiptFooter = r.receiptFooter.trim().slice(0, 80);
+  if (AUTO_NEW.includes(r.autoNewSec as AutoNew)) c.autoNewSec = r.autoNewSec as AutoNew;
+  if (BUFFER_BP.includes(r.bufferBp as Buffer)) c.bufferBp = r.bufferBp as Buffer;
+  if (typeof r.bigText === 'boolean') c.bigText = r.bigText;
+  if (typeof r.contrast === 'boolean') c.contrast = r.contrast;
+  c.staff = sanitizeStaff(r.staff);
+  if (BACKUP_EVERY.includes(r.backupEvery as BackupEvery)) c.backupEvery = r.backupEvery as BackupEvery;
   return c;
 }
 

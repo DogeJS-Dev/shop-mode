@@ -50,26 +50,44 @@ The free service allows 100 requests an hour and 1000 a day per connection, shar
 ## On an iPad at the counter
 
 - **Back from the customer screen**: the Staff control in the top corner. Hold it for a second (a ring fills) or tap it 3 times; with a staff PIN, tap it and enter the PIN. The back gesture and a reload also return to the till with the sale kept.
-- **Items**: "+ Add item" is the first tile; "Edit items" (or press and hold a tile) to rename, re-price, recolour, reorder or delete.
+- **Items and the catalogue**: tabs above the items (Favourites first, then your categories, Other, All), a search by name or short code, sizes with their own prices, and items priced at the counter. **Full screen** turns the whole screen into the item picker with a slim bar (items, total, Charge). "Edit items" (or press and hold a tile) changes one item; **Catalogue** (in Edit items or Settings > Selling) manages categories and many items at once, with CSV export and import.
+- **Staff** (Settings > Staff names, off by default): names with optional PINs; "Who is serving?" in the bar; the name goes on each sale, receipt and report. "Only managers can change things" puts Settings, the catalogue, discounts, refunds and deleting sales behind a manager's PIN.
 - **Install**: "Install Shop" on the first screen and in the bar; on iPad: Share (top right of Safari), Add to Home Screen, Add.
 - **Receipts**: on screen, 80 mm roll, A4 and Share, with a QR code to the transaction on a block explorer (template in Settings).
+- **After Paid** the till clears itself for the next customer after 8 seconds (Settings > Payments > Next sale starts: 5, 8, 15 s or when you tap New sale). "Last sale $15.71 · Receipt · Repeat" stays on the empty till, so the receipt is one tap away and the same order can be rung up again in one tap.
+- **Discounts**: "Discount" beside the note: 5, 10, 15 or 20% in one tap, or a percentage or amount typed in. It comes off the items before tax and tip and shows on the receipt, the CSV and the day report. With a staff PIN it asks for it.
+- **Part payments**: when less than the amount arrives, both QR codes ask only for the rest (the parts add up), so a customer who scans again never pays twice. Staff can also Accept as paid or cancel. More than asked: Accept as paid, and give back the difference yourself.
+- **Refunds** are notes: the till never sends money back. Refund the customer yourself (cash or from your wallet), then "Note a refund" on the sale; it leaves the day's totals.
+- **Today**: totals, by hour, by item, by staff, discounts, a search box (item, note, amount, sale number; "All days" searches every sale) and filters (Paid, Unpaid, Refunded). A quiet reminder appears when the shop data has not been backed up for a week (or as set in Settings).
+- **Your data** (Settings): everything is kept in IndexedDB on this device (one database per browser; on iPhone and iPad the Home Screen app has its own, separate from Safari: install first). Backups (one file, reminders, a folder on computers), Restore with a preview and Undo, a transfer code for settings and the catalogue, monthly reports, an archive for old months and a self-check. See "Where the data lives" below.
+- **Price buffer** (Settings > Exchange rate, off by default): adds 0.5, 1 or 2% to the DOGE amount of each sale to cover price moves while the customer pays; the sale's stored rate includes it, so receipts add up.
+- **Larger text** and **High contrast** (Settings > Appearance).
+
+## Where the data lives
+
+From 0.6 the till keeps its data in an IndexedDB database `dogejs-shop` (schema 1: `kv` for settings, catalogue and bookkeeping; `sales` with indexes on `createdAt` and `status`; `archive`; `snapshots`). The first 0.6 open moves the 0.5 localStorage data over, reads it back and keeps the old copy (removed after 30 days and a backup). Small per-device values stay in localStorage (`dogejs.shop.rates`, `polls`, `session`, `ui`, and a copy of `config`). The browser decides how long data is kept: `navigator.storage.persist()` is asked at good moments and Settings shows the answer. Each device and each browser keeps its own shop; nothing is sent anywhere. Back up.
+
+## Translating
+
+Every visible string is in `src/strings/en.ts`. To add a language: copy it to `src/strings/<code>.ts`, translate the values (keep the keys and the `{names}`; plural entries take `one`/`other` and the other CLDR forms your language needs), add it to `LOCALES` in `src/i18n.ts`, and run `npm test` (the string test fails on hard-coded text and unused keys). CSV column names stay in English (a file format). Only English is shipped.
 
 ## API overview
 
 Everything is a named export of `@dogejs/shop` (no DOM is touched on import):
 
-- `money`, `cart`: koinu and fiat conversion, formatting, keypad entry, quick items, the cart, tax (added or included) and tips.
+- `money`, `cart`: koinu and fiat conversion, formatting, keypad entry, quick items, the cart, discounts (`discountOf`, `totalsOf(subtotal, tax, tip, discount)`), repeat (`repeatCart`), tax (added or included) and tips.
 - `rate`, `uri`, `sale`, `match`, `detect`: rates, the `dogecoin:` URI, the sale record and its states (Waiting, Seen, Confirming n of m, Paid, Underpaid, Expired), exact-amount matching and payments in parts, one polling round.
 - `poll-plan`: the polling schedule and the free service budget (`nextCheckAt`, `checkNowAt`, `PollLedger`).
-- `history`, `receipt`, `csv`, `totals`: the day report (totals, average, by hour), the close-the-day summary, receipts, CSV.
-- `store`, `config`, `backup`, `pin`: browser storage (same keys since 0.1), settings, backup and restore, the staff PIN (PBKDF2-SHA256, a convenience lock).
+- `history`, `receipt`, `csv`, `totals`: the day report (totals, average, by hour, by item, discounts), the close-the-day summary, receipts, CSV.
+- `store`, `db`, `config`, `backup`, `pin`: storage (`Store.open(localStorage, IdbDb, now)`; `new Store(localStorage)` as in 0.5), the IndexedDB and in-memory databases, the move from 0.5 (`migrateLegacy`), settings, backup and restore (version 2), the staff PIN (PBKDF2-SHA256, a convenience lock).
+- `catalogue`, `people`, `i18n`: categories, tabs, search, bulk price changes, the catalogue CSV; staff and roles; `t()` and the `Intl` formats.
 - `servers`, `secrets`, `qr`, `demo`, `pwa`: server checks, the guard that refuses private keys and recovery phrases, QR drawing, demo data, install and wake-lock helpers.
 
 `dist/shop.js` is the till itself (an IIFE), not an API.
 
 ## Screenshots
 
-Real captures of the demo on the test network (made with `e2e/capture.py` and `e2e/webp.py`), in `site/images/shots/`:
+Real captures of the till (made with `tools/capture/shop.py` outside this package), in `site/images/shots/`, among them:
 
 - `shop-tablet.webp`: the till on an iPad in landscape (quick items and keypad, the current sale, Charge).
 - `shop-tablet-qr.webp`: waiting for the payment on an iPad (the sale's items left, the QR code right).
@@ -78,23 +96,24 @@ Real captures of the demo on the test network (made with `e2e/capture.py` and `e
 - `shop-phone-qr.webp`: the customer view on a phone.
 - `shop-paid.webp`: "Paid, thank you" on the customer view.
 - `shop-receipt.webp`: a receipt with Share and Print.
-- `card-shop.webp`: the home page card (tablet till beside a phone customer view).
+- `shop-fullscreen.webp`, `shop-catalogue.webp`, `shop-backup.webp` (0.6): full-screen items, the Catalogue manager, Settings > Your data.
 
 ## Tests
 
 ```sh
-npm test          # 119 unit and jsdom tests
+npm test          # 170 unit and jsdom tests (incl. the string table check)
 npm run typecheck
 python3 shop-mode/e2e/matrix.py PORT   # device matrix in headless Chrome (strict server on PORT)
 python3 shop-mode/e2e/layout.py PORT [OUT]  # 49 real iPad/phone viewport sizes: keypad shape, overlaps, Charge
 python3 shop-mode/e2e/touch.py PORT [OUT]   # touch on iPad and iPhone profiles: Staff control, PIN, items, install
 python3 shop-mode/e2e/pwa.py PORT SPARE_PORT
+python3 shop-mode/e2e/data.py PORT [--perf]   # real IndexedDB: the 0.5 move, 50,000 sales, long session, midnight, two tabs
 python3 shop-mode/site/icons.py        # redraws every icon size and launch image from one vector
 ```
 
 ## Status
 
-Version 0.4.0, not published to npm. Tested with unit tests and in headless Chrome against simulated and fake servers. It has not been installed on a real iPad or iPhone, used with a real receipt printer, or used with a real payment. Without a server the seller confirms each payment in their own wallet.
+Version 0.6.0, not published to npm. Tested with unit tests and in headless Chrome against simulated and fake servers. It has not been installed on a real iPad or iPhone, used with a real receipt printer, or used with a real payment. Without a server the seller confirms each payment in their own wallet.
 
 ## Licence
 

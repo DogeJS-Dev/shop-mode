@@ -4,6 +4,7 @@ import { CURRENCY_SYMBOL, formatScaled, isFiat } from './money.js';
 import { formatDogeText } from './money.js';
 import type { Sale } from './sale.js';
 import { DEFAULT_FOOTER, explorerLink, formatTaxPercent, type Config } from './config.js';
+import { t } from './i18n.js';
 
 export interface ReceiptRow {
   label: string;
@@ -63,30 +64,32 @@ export function receiptOf(s: Sale, shop: ReceiptShop): Receipt {
   const fiat = isFiat(c) && s.fiatMinor !== undefined;
   const doge = formatDogeText(BigInt(s.koinu), true) + ' DOGE';
   const total = fiat ? moneyText(BigInt(s.fiatMinor as string), c) : doge;
-  if (s.subtotal !== undefined && (s.tax || s.tip)) sums.push({ label: 'Subtotal', value: moneyText(BigInt(s.subtotal), c) });
+  if (s.subtotal !== undefined && (s.tax || s.tip || s.discount)) sums.push({ label: t('till.subtotal'), value: moneyText(BigInt(s.subtotal), c) });
+  if (s.discount) sums.push({ label: t('till.discount') + (s.discountLabel && s.discountLabel.endsWith('%') ? ' ' + s.discountLabel : ''), value: '−' + moneyText(BigInt(s.discount), c) });
   if (s.tax) {
     const rate = s.taxBp ? ` ${formatTaxPercent(s.taxBp)}%` : '';
-    sums.push({ label: s.taxIncluded ? `Includes tax${rate}` : `Tax${rate}`, value: moneyText(BigInt(s.tax), c) });
+    sums.push({ label: s.taxIncluded ? t('receipt.includesTax', { rate }) : t('receipt.tax', { rate }), value: moneyText(BigInt(s.tax), c) });
   }
-  if (s.tip) sums.push({ label: 'Tip', value: moneyText(BigInt(s.tip), c) });
-  sums.push({ label: 'Total', value: total, strong: true });
+  if (s.tip) sums.push({ label: t('till.tip'), value: moneyText(BigInt(s.tip), c) });
+  sums.push({ label: t('till.total'), value: total, strong: true });
   const rate = s.rateE8 && isFiat(c) ? `1 DOGE = ${CURRENCY_SYMBOL[c]}${formatScaled(BigInt(s.rateE8), 8, 2)}` : '';
   const txids = s.txid ? (s.txids && s.txids.length > 1 ? s.txids : [s.txid]) : [];
   const txid = s.txid ?? '';
   let status: Receipt['status'];
-  if (s.refund) status = { kind: 'refunded', text: 'Refunded' + (s.refund.note ? ': ' + s.refund.note : '') };
-  else if (s.status === 'paid') status = { kind: 'paid', text: 'Paid with Dogecoin' };
-  else if (s.status === 'marked') status = { kind: 'marked', text: 'Paid with Dogecoin (checked by the shop)' };
-  else if (s.status === 'cancelled') status = { kind: 'cancelled', text: 'Cancelled' };
-  else status = { kind: 'open', text: 'Not paid yet' };
-  const facts: ReceiptRow[] = [{ label: 'Paid in DOGE', value: doge }];
-  if (rate) facts.push({ label: 'Rate', value: rate });
-  if (txid) facts.push({ label: txids.length > 1 ? 'Transactions' : 'Transaction', value: txids.join(' ') });
-  else if (s.status === 'marked') facts.push({ label: 'Transaction', value: 'Checked by the shop' });
-  if (s.network === 'testnet') facts.push({ label: 'Network', value: 'Test network' });
-  if (s.refund) facts.push({ label: 'Refunded', value: s.refund.note || 'Yes' });
+  if (s.refund) status = { kind: 'refunded', text: t('till.refunded') + (s.refund.note ? ': ' + s.refund.note : '') };
+  else if (s.status === 'paid') status = { kind: 'paid', text: t('receipt.paidWithDogecoin') };
+  else if (s.status === 'marked') status = { kind: 'marked', text: t('receipt.paidWithDogecoinChecked') };
+  else if (s.status === 'cancelled') status = { kind: 'cancelled', text: t('receipt.cancelled') };
+  else status = { kind: 'open', text: t('receipt.notPaidYet') };
+  const facts: ReceiptRow[] = [{ label: t('receipt.paidInDoge2'), value: doge }];
+  if (rate) facts.push({ label: t('receipt.rate2'), value: rate });
+  if (txid) facts.push({ label: txids.length > 1 ? t('receipt.transactions') : t('receipt.transaction'), value: txids.join(' ') });
+  else if (s.status === 'marked') facts.push({ label: t('receipt.transaction'), value: t('receipt.checkedByTheShop') });
+  if (s.network === 'testnet') facts.push({ label: t('receipt.network'), value: t('print.testNetwork') });
+  if (s.refund) facts.push({ label: t('till.refunded'), value: s.refund.note || t('receipt.yes') });
+  if (s.staff) facts.push({ label: t('staff.servedBy'), value: s.staff });
   return {
-    shop: o.shopName || 'Receipt',
+    shop: o.shopName || t('till.receipt'),
     line: o.receiptLine ?? '',
     time: s.createdAt,
     ref: s.id.slice(-5).toUpperCase(),
@@ -109,21 +112,21 @@ export function receiptOf(s: Sale, shop: ReceiptShop): Receipt {
 }
 
 /** Plain text for Share / Copy: readable in any font (no column alignment that a proportional font would break). */
-export function receiptText(r: Receipt, fmtTime: (t: number) => string): string {
+export function receiptText(r: Receipt, fmtTime: (tv: number) => string): string {
   const out: string[] = [r.shop];
   if (r.line) out.push(r.line);
-  out.push(`${fmtTime(r.time)} · Sale ${r.ref}`, '');
+  out.push(t('receipt.sale', { amount: fmtTime(r.time), ref: r.ref }), '');
   for (const i of r.items) out.push(`${i.qty} x ${i.name}  ${i.amount}`);
   if (r.items.length) out.push('');
-  for (const s of r.sums) out.push(s.strong ? `TOTAL: ${s.value}` : `${s.label}: ${s.value}`);
-  if (r.doge !== r.total) out.push(`Paid in DOGE: ${r.doge}`);
-  if (r.rate) out.push(`Rate: ${r.rate}`);
+  for (const s of r.sums) out.push(s.strong ? t('receipt.total', { value: s.value }) : `${s.label}: ${s.value}`);
+  if (r.doge !== r.total) out.push(t('receipt.paidInDoge', { doge: r.doge }));
+  if (r.rate) out.push(t('receipt.rate', { rate: r.rate }));
   out.push('', (r.status.kind === 'paid' || r.status.kind === 'marked' ? '✓ ' : '') + r.status.text);
-  if (r.txids.length) out.push(`${r.txids.length > 1 ? 'Transactions' : 'Transaction'}: ${r.txids.join(' ')}`);
+  if (r.txids.length) out.push(t('receipt.text', { v: r.txids.length > 1 ? t('receipt.transactions') : t('receipt.transaction'), join: r.txids.join(' ') }));
   if (r.explorer) out.push(r.explorer);
-  if (r.network === 'testnet') out.push('Network: Test network');
-  if (r.note) out.push(`Note: ${r.note}`);
-  if (r.demo) out.push('Demo sale on the test network');
+  if (r.network === 'testnet') out.push(t('receipt.networkTestNetwork'));
+  if (r.note) out.push(t('receipt.note', { note: r.note }));
+  if (r.demo) out.push(t('receipt.demoSaleOnThe'));
   if (r.footer) out.push('', r.footer);
   return out.join('\n');
 }

@@ -1,15 +1,16 @@
 import type { Currency } from './money.js';
 import type { Network } from './config.js';
 import { formatDogeText } from './money.js';
+import { t } from './i18n.js';
 
 export type SaleStatus = 'waiting' | 'paid' | 'marked' | 'cancelled' | 'expired';
 
 export const STATUS_LABEL: Record<SaleStatus, string> = {
-  waiting: 'Waiting',
-  paid: 'Paid',
-  marked: 'Marked paid',
-  cancelled: 'Cancelled',
-  expired: 'Expired',
+  waiting: t('sale.waiting'),
+  paid: t('till.paid'),
+  marked: t('till.markedPaid'),
+  cancelled: t('receipt.cancelled'),
+  expired: t('sale.expired'),
 };
 
 /** Default time a sale waits for its payment (the till's setting, 10 to 60 minutes). */
@@ -72,6 +73,36 @@ export interface Sale {
   refund?: { at: number; note: string };
   /** How the sale was paid when marked by hand while offline or without a server. */
   offline?: boolean;
+  /* 0.5.0 */
+  /** Discount taken off the subtotal (minor units), and how it was given ("10%" or "$2.00"). */
+  discount?: string;
+  discountLabel?: string;
+  /** Price buffer applied to the DOGE amount (basis points; the stored rate already includes it). */
+  bufferBp?: number;
+  /* 0.6.0 */
+  /** Who served (staff names on). */
+  staff?: string;
+  /** Every change after the sale was made, oldest first: never rewritten, only added to. */
+  log?: SaleLogEntry[];
+  /** When the sale last changed (ms). */
+  updatedAt?: number;
+}
+
+/** One change to a sale: what happened, when, and who was serving. */
+export interface SaleLogEntry {
+  at: number;
+  /** made, seen, partial, paid, mark, cancel, refund, expire, restore, staff */
+  ev: string;
+  by?: string;
+  note?: string;
+}
+export const MAX_LOG = 40;
+
+/** The sale with `entry` added to its history (the oldest entries after MAX_LOG are kept, the middle dropped). */
+export function logged(s: Sale, entry: SaleLogEntry): Sale {
+  const log = [...(s.log ?? []), entry];
+  const trimmed = log.length > MAX_LOG ? [...log.slice(0, 5), ...log.slice(-(MAX_LOG - 5))] : log;
+  return { ...s, log: trimmed, updatedAt: entry.at };
 }
 
 export type SaleEvent =
@@ -127,6 +158,18 @@ export function transition(sale: Sale, ev: SaleEvent): Sale {
   }
 }
 
+/**
+ * Koinu the customer still has to send: the whole amount, or, when part of it has arrived (underpaid), only the
+ * rest. The QR codes and payment links ask for this, so a customer who scans again never pays twice. Payments in
+ * parts add up (see `partialFor`), so the rest completes the sale.
+ */
+export function dueKoinu(s: Pick<Sale, 'koinu' | 'receivedKoinu' | 'txid'>): bigint {
+  const want = BigInt(s.koinu);
+  if (s.txid || !s.receivedKoinu) return want;
+  const got = BigInt(s.receivedKoinu);
+  return got > 0n && got < want ? want - got : want;
+}
+
 export function isOpen(sale: Sale): boolean {
   return sale.status === 'waiting';
 }
@@ -148,23 +191,23 @@ export interface SaleState {
 
 /** What to show for a sale right now. */
 export function saleState(s: Sale): SaleState {
-  if (s.status === 'cancelled') return { kind: 'cancelled', label: 'Cancelled', text: 'Cancelled' };
-  if (s.status === 'paid') return { kind: 'paid', label: 'Paid', text: 'Paid' };
-  if (s.status === 'marked') return { kind: 'marked', label: 'Marked paid', text: 'Marked paid by hand' };
+  if (s.status === 'cancelled') return { kind: 'cancelled', label: t('receipt.cancelled'), text: t('receipt.cancelled') };
+  if (s.status === 'paid') return { kind: 'paid', label: t('till.paid'), text: t('till.paid') };
+  if (s.status === 'marked') return { kind: 'marked', label: t('till.markedPaid'), text: t('sale.markedPaidByHand') };
   const need = s.needConfirmations;
   if (s.txid) {
     const n = s.confirmations ?? 0;
-    if (n === 0) return { kind: 'seen', label: 'Seen', text: `Payment seen. Waiting for ${need === 1 ? 'its confirmation' : need + ' confirmations'}.` };
-    return { kind: 'confirming', label: `Confirming ${n} of ${need}`, text: `Payment seen. Confirming ${n} of ${need}.` };
+    if (n === 0) return { kind: 'seen', label: t('sale.seen'), text: need === 1 ? t('sale.paymentSeenWaitingOne') : t('sale.paymentSeenWaitingFor', { v: need + '' }) };
+    return { kind: 'confirming', label: t('sale.confirmingOf', { n, need }), text: t('sale.paymentSeenConfirmingOf', { n, need }) };
   }
   if (s.receivedKoinu) {
     const got = BigInt(s.receivedKoinu);
     const want = BigInt(s.koinu);
-    if (got < want) return { kind: 'underpaid', label: 'Underpaid', text: `Underpaid: ${formatDogeText(want - got, true)} DOGE more needed.` };
-    if (got > want) return { kind: 'overpaid', label: 'More than asked', text: `Received ${formatDogeText(got, true)} DOGE, more than asked. Tap Mark as paid if that is right.` };
+    if (got < want) return { kind: 'underpaid', label: t('sale.underpaid'), text: t('sale.partPaidDogeStill', { amount: formatDogeText(want - got, true) }) };
+    if (got > want) return { kind: 'overpaid', label: t('sale.moreThanAsked'), text: t('sale.receivedDogeMoreThan', { amount: formatDogeText(got - want, true) }) };
   }
-  if (s.status === 'expired') return { kind: 'expired', label: 'Expired', text: 'Expired: no payment was seen in time.' };
-  return { kind: 'waiting', label: 'Waiting', text: 'Waiting for payment' };
+  if (s.status === 'expired') return { kind: 'expired', label: t('sale.expired'), text: t('sale.expiredNoPaymentWas') };
+  return { kind: 'waiting', label: t('sale.waiting'), text: t('sale.waitingForPayment') };
 }
 
 export function newSaleId(now: number, random: () => number = Math.random): string {
@@ -172,15 +215,15 @@ export function newSaleId(now: number, random: () => number = Math.random): stri
 }
 
 /** Start of the local day containing `t`. */
-export function startOfDay(t: number): number {
-  const d = new Date(t);
+export function startOfDay(tv: number): number {
+  const d = new Date(tv);
   d.setHours(0, 0, 0, 0);
   return d.getTime();
 }
 
 /** Start of the local day after the one containing `t` (handles daylight saving changes). */
-export function startOfNextDay(t: number): number {
-  const d = new Date(startOfDay(t));
+export function startOfNextDay(tv: number): number {
+  const d = new Date(startOfDay(tv));
   d.setDate(d.getDate() + 1);
   return d.getTime();
 }

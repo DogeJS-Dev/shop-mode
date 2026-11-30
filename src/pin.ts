@@ -4,6 +4,7 @@
  * against someone holding the unlocked device with developer tools.
  */
 import type { PinHash } from './config.js';
+import { t } from './i18n.js';
 
 export const PIN_ITERATIONS = 100_000;
 /** After this many wrong PINs in a row, wait. */
@@ -27,7 +28,7 @@ function unhex(h: string): Uint8Array {
 
 async function derive(pin: string, salt: Uint8Array, iter: number): Promise<string> {
   const subtle = globalThis.crypto.subtle;
-  const key = await subtle.importKey('raw', new TextEncoder().encode(pin), 'PBKDF2', false, ['deriveBits']);
+  const key = await subtle.importKey('raw', new TextEncoder().encode(pin), t('pin.pbkdf2'), false, ['deriveBits']);
   const bits = await subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: salt as BufferSource, iterations: iter }, key, 256);
   return hex(bits);
 }
@@ -71,8 +72,8 @@ export class PinLock {
     return this.now() < this.waitUntil ? this.waitUntil : 0;
   }
   async unlock(pin: string, h: PinHash): Promise<UnlockResult> {
-    const t = this.now();
-    if (t < this.waitUntil) return { ok: false, reason: 'wait', until: this.waitUntil };
+    const tv = this.now();
+    if (tv < this.waitUntil) return { ok: false, reason: 'wait', until: this.waitUntil };
     if (await checkPin(pin, h)) {
       this.wrong = 0;
       this.until = this.now() + PIN_UNLOCK_MS;

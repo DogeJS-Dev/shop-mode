@@ -65,8 +65,9 @@ with sync_playwright() as p:
         # Items view
         if pg.is_visible('#sh-tab-items'):
             pg.tap('#sh-tab-items')
-        first = pg.evaluate("(() => { const g = document.querySelector('.sh-items'); return g && g.firstElementChild ? g.firstElementChild.id : null })()")
-        if first != 'sh-item-add': bad.append(f'first tile {first}')
+        # 0.6: "+ Add item" leads only while the catalogue is small (under 6 items); then the first tile is an item.
+        first = pg.evaluate("(() => { const g = document.querySelector('.sh-items'); const f = g && g.firstElementChild; return f ? (f.id || (f.dataset.item ? 'item' : f.className)) : null })()")
+        if first not in ('sh-item-add', 'item'): bad.append(f'first tile {first}')
         tiles = pg.evaluate("[...document.querySelectorAll('.sh-items > *')].filter(n=>n.offsetParent).map(n=>{const b=n.getBoundingClientRect();return {x:b.x,y:b.y,r:b.right,b:b.bottom}})")
         for i in range(len(tiles)):
             for j in range(i + 1, len(tiles)):

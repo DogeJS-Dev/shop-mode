@@ -37,13 +37,13 @@ export function chime(): void {
       const g = c.createGain();
       o.type = 'sine';
       o.frequency.value = f;
-      const t = t0 + i * 0.14;
-      g.gain.setValueAtTime(0.0001, t);
-      g.gain.exponentialRampToValueAtTime(0.25, t + 0.02);
-      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.32);
+      const tv = t0 + i * 0.14;
+      g.gain.setValueAtTime(0.0001, tv);
+      g.gain.exponentialRampToValueAtTime(0.25, tv + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, tv + 0.32);
       o.connect(g).connect(c.destination);
-      o.start(t);
-      o.stop(t + 0.34);
+      o.start(tv);
+      o.stop(tv + 0.34);
     }
   } catch {
     /* no audio */

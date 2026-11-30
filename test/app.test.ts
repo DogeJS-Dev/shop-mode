@@ -205,7 +205,10 @@ describe('the till (jsdom)', () => {
     const s = t.app.allSales()[0]!;
     txs = [{ txid: 'p1', outputs: [{ address: DEMO_ADDRESS, valueKoinu: BigInt(s.koinu) - 100_000_000n }], status: { confirmed: false } }];
     await t.app.poll();
-    expect(t.$('#sh-state-text').textContent).toBe('Underpaid: 1.00000000 DOGE more needed.');
+    expect(t.$('#sh-state-text').textContent).toBe('Part paid: 1.00000000 DOGE still to come. The QR code now asks only for the rest.');
+    // 0.5: both QR codes now ask only for the missing 1 DOGE (a second scan never pays the whole amount again)
+    expect(t.app.paymentLink(t.app.allSales()[0]!)).toMatch(/amount=1(&|$)/);
+    expect(t.$('#sh-mark').textContent).toBe('Accept as paid');
     t.app.destroy();
   });
 
@@ -233,6 +236,7 @@ describe('the till (jsdom)', () => {
     t.click('#sh-mark');
     t.app.openSettings(t.root);
     t.click('#sh-s-backup');
+    await sleep(20);
     const file = t.downloads[0]!;
     expect(file.name).toMatch(/^corner-shop-backup-\d{4}-\d\d-\d\d\.json$/);
     const t2 = setup({}, {});
@@ -242,6 +246,10 @@ describe('the till (jsdom)', () => {
     Object.defineProperty(input, 'files', { value: [{ text: async () => file.text }], configurable: true });
     input.dispatchEvent(new Event('change'));
     await sleep(20);
+    // 0.6: a preview first (what the file holds next to this till), then Restore.
+    expect(document.getElementById('sh-rs-table')?.textContent).toContain('Corner');
+    (document.getElementById('sh-rs-go') as HTMLButtonElement).click();
+    await sleep(30);
     expect(t2.app.items.map((i) => i.name)).toEqual(['Flat white', 'Croissant']);
     expect(t2.app.sales.length).toBe(1);
     expect(t2.app.cfg.shopName).toBe('Corner');
@@ -273,7 +281,8 @@ describe('the till (jsdom)', () => {
     expect(app.view).toBe('start');
     (document.getElementById('sh-start-done') as HTMLButtonElement).click();
     expect(app.view).toBe('till');
-    expect(document.getElementById('sh-store-note')?.textContent).toContain('not saving');
+    // 0.6: a full store says so (back up, free some space)
+    expect(document.getElementById('sh-store-note')?.textContent).toMatch(/not saving|out of storage space/);
     app.destroy();
   });
 

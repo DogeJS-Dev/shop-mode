@@ -1,33 +1,50 @@
 import { ShopApp } from './app.js';
 import { openLink } from './links.js';
 import { browserStorage, Store } from './store.js';
+import { IdbDb } from './db.js';
 import { isStandalone, registerWorker } from './pwa.js';
 import { el } from './dom.js';
+import { t } from './i18n.js';
 
 const THEME_COLOR = { light: '#FFFBEF', dark: '#17120A' } as const;
 
-function boot(): void {
+async function openStore(): Promise<Store> {
+  const ls = browserStorage();
+  let db: IdbDb | null = null;
+  try {
+    if (typeof indexedDB !== 'undefined') db = await IdbDb.open(indexedDB);
+  } catch {
+    db = null;
+  }
+  return Store.open(ls, db, Date.now());
+}
+
+async function boot(): Promise<void> {
   const root = document.getElementById('shop-app');
   if (!root) return;
+  const store = await openStore();
   const html = document.documentElement;
   html.classList.toggle('is-standalone', isStandalone());
   root.textContent = '';
   const printRoot = document.getElementById('sh-print') ?? undefined;
   const app = new ShopApp({
     root,
-    store: new Store(browserStorage()),
+    store,
     fetchFn: (url, init) => fetch(url, { ...init, cache: 'no-store', credentials: 'omit' }),
     ...(printRoot ? { printRoot } : {}),
-    onTheme: (t) => {
-      html.dataset.theme = t;
-      html.style.colorScheme = t;
-      for (const m of Array.from(document.querySelectorAll('meta[name="theme-color"]'))) m.setAttribute('content', THEME_COLOR[t]);
+    onTheme: (tv) => {
+      html.dataset.theme = tv;
+      html.style.colorScheme = tv;
+      for (const m of Array.from(document.querySelectorAll('meta[name="theme-color"]'))) m.setAttribute('content', THEME_COLOR[tv]);
     },
   });
   openLink(app, location, history);
+  store.onProblem = () => app.updateNotices();
+  // A new version never interrupts a sale: it is applied at the next idle moment (or now, with Reload).
   registerWorker((apply) => {
+    app.updateReady = apply;
     if (document.getElementById('sh-update')) return;
-    const bar = el('div', { class: 'sh-update', id: 'sh-update', role: 'status' }, el('span', {}, 'Update available'), el('button', { type: 'button', class: 'sh-btn primary', id: 'sh-update-go', onclick: () => apply() }, 'Reload'));
+    const bar = el('div', { class: 'sh-update', id: 'sh-update', role: 'status' }, el('span', {}, t('app.updateIdle')), el('button', { type: 'button', class: 'sh-btn primary', id: 'sh-update-go', onclick: () => apply() }, t('app.reload')));
     app.app.prepend(bar);
   });
   window.matchMedia?.('(display-mode: standalone)').addEventListener?.('change', () => {
@@ -51,17 +68,17 @@ function keepFieldsInView(html: HTMLElement): void {
   sync();
   vv?.addEventListener('resize', sync);
   document.addEventListener('focusin', (e) => {
-    const t = e.target as HTMLElement | null;
-    if (!t || !t.matches('input[type=text], input[type=password], input:not([type]), textarea, select')) return;
+    const tv = e.target as HTMLElement | null;
+    if (!tv || !tv.matches('input[type=text], input[type=password], input:not([type]), textarea, select')) return;
     window.setTimeout(() => {
-      if (document.activeElement !== t) return;
+      if (document.activeElement !== tv) return;
       sync();
-      const r = t.getBoundingClientRect();
+      const r = tv.getBoundingClientRect();
       const bottom = vv ? vv.offsetTop + vv.height : window.innerHeight;
-      if (r.bottom > bottom - 12 || r.top < (vv?.offsetTop ?? 0)) t.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      if (r.bottom > bottom - 12 || r.top < (vv?.offsetTop ?? 0)) tv.scrollIntoView({ block: 'center', behavior: 'smooth' });
     }, 350);
   });
 }
 
-if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
-else boot();
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => void boot());
+else void boot();

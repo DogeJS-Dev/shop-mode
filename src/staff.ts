@@ -87,20 +87,20 @@ export class StaffGesture {
     } else {
       on('touchstart', (e) => {
         if (e.cancelable) e.preventDefault();
-        const t = e.changedTouches[0];
-        if (t) this.down(t.identifier, t.clientX, t.clientY);
+        const tv = e.changedTouches[0];
+        if (tv) this.down(tv.identifier, tv.clientX, tv.clientY);
       }, { passive: false });
       on('touchmove', (e) => {
-        const t = e.changedTouches[0];
-        if (t) this.move(t.identifier, t.clientX, t.clientY);
+        const tv = e.changedTouches[0];
+        if (tv) this.move(tv.identifier, tv.clientX, tv.clientY);
       }, { passive: true });
       on('touchend', (e) => {
-        const t = e.changedTouches[0];
-        if (t) this.up(t.identifier);
+        const tv = e.changedTouches[0];
+        if (tv) this.up(tv.identifier);
       });
       on('touchcancel', (e) => {
-        const t = e.changedTouches[0];
-        if (t) this.up(t.identifier);
+        const tv = e.changedTouches[0];
+        if (tv) this.up(tv.identifier);
       });
     }
     on('contextmenu', (e) => e.preventDefault());
@@ -134,10 +134,10 @@ export class StaffGesture {
   }
 
   private tap(): boolean {
-    const t = this.now();
-    if (t - this.lastTap > this.gap) this.taps = 0;
+    const tv = this.now();
+    if (tv - this.lastTap > this.gap) this.taps = 0;
     this.taps += 1;
-    this.lastTap = t;
+    this.lastTap = tv;
     if (this.taps >= this.needTaps) {
       this.finish();
       return true;

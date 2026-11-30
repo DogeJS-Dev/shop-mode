@@ -2,6 +2,61 @@
 
 Nothing has been published to npm yet, so 0.1.0 is not a published release. The date is when the first version was built.
 
+## 0.6.0 (2026-11-30)
+
+A catalogue and a real item picker, staff names, every word in one table, and data that lasts: the shop now keeps its data in IndexedDB, with backups people actually make.
+
+### Added
+- **Catalogue**: categories (name, colour, order) and items with category, short code, sizes with their own prices, "ask the price each time" (open price), favourite and hidden flags; the catalogue order is the till order. Up to 2,000 items (was 24 quick items).
+- **The till**: a tab bar (Favourites first, then the categories, Other, All), a search by name, size or code (Enter adds the first match), quantity badges that count all sizes, tiles that shrink when a tab has many items, and **Full screen items**: the whole screen is the picker with a slim bar (items, total, Charge); the sale takes the screen when charged and full screen comes back for the next sale (Escape leaves it). A size picker and an open-price sheet appear when such an item is tapped. "+ Add item" leads only while the catalogue is small.
+- **Catalogue manager** (Edit items > Catalogue, or Settings > Selling): categories (add, rename, colour, earlier/later, delete keeping the items), item list with search, add, edit, duplicate, up/down; ticked items can be moved to a category, have prices changed by a percentage (rounded to the cent; sizes too), be made favourite, hidden or shown, or deleted (two taps). **CSV export and import** with a preview (added, updated, skipped lines with the reason; merge or replace); columns documented in `src/catalogue.ts` and on the import screen; formula cells defused both ways.
+- **Staff** (off by default): named people with an optional 4-digit PIN each and a manager or staff role; "Who is serving?" in the bar; the name goes on the sale (`staff`), the receipt ("Served by"), the sale list, the day and month reports ("By staff"). With "Only managers can change things" on, Settings, the catalogue, discounts, refund notes and deleting sales need a manager's PIN (only possible once a manager has a PIN). PINs are hashed like the shop PIN and left out of backup files.
+- **Translation-ready**: every visible string is in `src/strings/en.ts` (one typed table, 772 keys); `t(key, vars)` fills `{names}` and chooses plural forms with `Intl.PluralRules`; numbers, dates and times go through `Intl` (with English, in the device's regional format, as before). Settings > Appearance > Language (English is the only language shipped). `test/strings.test.ts` fails when visible text is written into the UI code, when a key is missing, or when a key is unused.
+- **IndexedDB storage** (`src/db.ts`): database `dogejs-shop`, schema 1, stores `kv` (config, catalogue, meta), `sales` (indexes createdAt, status), `archive`, `snapshots`. The till keeps the settings, the catalogue and the last 7 days of sales in memory and reads older days when shown; writes go in order in the background; only changed sales are written.
+- **The move from 0.5**: the first open copies the localStorage settings, items and every sale into the database, reads each record back and compares it, and only then records the move (`meta`); the old copy stays and is removed only after 30 days and a backup since. Any difference: nothing is recorded and the till keeps working from localStorage. Sales a stale 0.5 tab adds later are brought over at the next open. Tested with real 0.5.0 data (`test/fixtures/`, made by the 0.5.0 build).
+- **Every change to a sale is added to its history** (`log`: time, event, who served, note) and `updatedAt`; the sale's details show it. Restores keep the copy that got further.
+- **Your data** (Settings): backups first (last backup "3 days ago", Back up, Restore, reminders every day/3 days/week/2 weeks/never), storage status ("protected by the browser" / "not protected: back up regularly") with space used and "Ask the browser to keep it" (`navigator.storage.persist()`, also asked by itself after setup, the first paid sale and when the installed app opens), on Chrome and Edge for computers a **backup folder** written at every Close the day, a **transfer code** (settings and catalogue as text), **monthly reports** (CSV, printed summary with by day/item/staff), all sales as CSV, **Archive** of months older than 3 months (still searched, exported, backed up), **Check saved data**, and **Undo the last restore** (safety copies).
+- **Restore** shows the file next to the till (shop, items, categories, sales and their dates) and offers Merge or Replace; a safety copy is taken first.
+- **Install first** on iPhone and iPad in a Safari tab: the first screen says "Install Shop first so your products and sales are kept" (with "Set up here in Safari anyway"); a till already set up in Safari shows a slim "This shop is kept in Safari only. Move it to the app" line with a three-step guide (backup file or transfer code, install, restore). The installed app's first screen leads with "Restore from backup" and "Paste a transfer code".
+- **Today**: earlier days are read from the database (also archived months); "All days" searches every sale, newest first (200 at a time). Close the day shows the last backup and saves to the backup folder.
+- **Two tabs** of the same till: both say so (BroadcastChannel).
+- A self-check on open: records that cannot be read are counted and a notice offers Restore.
+
+### Changed
+- The customer screen no longer says "When you have paid, show your wallet at the counter." when payments are confirmed by hand (the staff are there; the green screen says Paid).
+- A new version waits until the till has been idle for 20 seconds (no sale, nothing typed, no dialog) and then starts by itself; the bar says "A new version is ready. It starts by itself when the till is idle." with Reload.
+- Exchange rate: once a minute while a sale is being built or charged, every 5 minutes when idle (was every minute all day), never while hidden or offline.
+- When the first exchange rate arrives the item grid is drawn at once (before, items priced in the shop's currency appeared only after a reload).
+- Storage full shows "This device is out of storage space ..." with Back up now; the till goes on working and the notice goes when writes succeed again.
+- Backup files are version 2 (categories, staff without PINs, every sale, one per line, up to 150 MiB); 0.3 to 0.5 files restore as before. No 2,000-sale limit any more (it stays only without IndexedDB).
+- `Store.open(storage, db, now)` (async) is the new way to open the store; `new Store(storage)` still works from localStorage.
+- Tests: 136 to 170; new `e2e/data.py` (real IndexedDB in Chrome: the 0.5 move, 50,000 sales, 6 hours on the customer view, midnight, two tabs).
+
+## 0.5.0 (2026-11-29)
+
+A pass to make a full day at the counter faster and safer.
+
+### Added
+- **The next sale starts by itself.** After Paid (or Marked paid) the till and the customer screen show "Next sale in 8 s" and then clear themselves for the next customer. Settings > Payments > "Next sale starts": after 5, 8 (default) or 15 seconds, or when you tap New sale. "Stay on this sale" stops the countdown; it also waits while a dialog such as the receipt is open.
+- **Last sale, one tap away.** The empty till shows "Last sale $15.71 · Receipt · Repeat": the receipt of the sale that just went, and Repeat, which rings up the same items again (current items at today's price; other lines as sold).
+- **Discounts**: "Discount" beside the note on the current sale. 5, 10, 15 or 20% in one tap, or a percentage or an amount typed in; shown with a × to remove. It comes off the items before tax, and the tip percentages are worked out on what is left. Stored on the sale (`discount`, `discountLabel`) and shown on the sale screen, receipts (screen, print, text), the CSV (new last column "Discount") and the day report. With a staff PIN, giving a discount asks for it.
+- **Part payments ask only for the rest.** When less than the amount arrives, the staff and customer QR codes and the payment link ask only for what is missing ("5 DOGE still to pay, of $13.80"); the parts add up as before, so the sale completes. Before, the QR kept asking for the whole amount and a customer who scanned again paid twice. The buttons say "Accept as paid" for part or over payments; the customer screen says "Part of your payment arrived. Please scan again to send the rest."
+- **Today**: totals by item (most sold first, with amounts), discounts and "Marked by hand" in the figures; a search box (items, note, amount, sale number, transaction) and filters All / Paid / Unpaid / Refunded. The printed and shared day summary ends with the items sold and counts paid sales seen on the network.
+- **Backup reminder**: Today says "Last backup: never / 9 days ago · Back up now" when there are sales not in a backup (first after a day or 20 sales, then weekly). From 1800 sales it warns that this browser keeps the latest 2000 and offers a backup. Backups record when they were made (`dogejs.shop.ui`: `backupAt`, `backupSales`).
+- **Price buffer** (Settings > Exchange rate, off by default): +0.5%, +1% or +2% on the DOGE amount of each sale, to cover price moves while the customer pays. The rate frozen on the sale already includes it (`bufferedRate`), so a receipt's DOGE amount and rate agree; `bufferBp` is kept on the sale. The till's rate line says "+1% buffer" while it is on.
+- **Larger text** and **High contrast** (Settings > Appearance).
+- The customer screen shows the receipt line (address, website) under the shop name.
+- `tools/make-icons.py --app shop SOURCE` (outside this package) regenerates every icon file of the till from one square image.
+
+### Changed
+- Offline, the line above Charge says that sales are saved on this device and nothing needs to sync later.
+- The phone's cart chip says "3 items ›" (it showed the subtotal beside a different, taxed total).
+- Settings: the section bar stays solid while the page scrolls under it (text showed through); "The screen turns green" choices are shorter ("When seen", "1 confirmation", "3 confirmations") so they are not cut off.
+- Settings section links (Shop, Payments, ... Data) scroll only the settings body: before, they also scrolled the dialog itself, hiding its title and close button, and the section's heading sat under the bar. The tax mode select no longer sticks out of the dialog.
+- Tapping an item updates its quantity badge in place instead of redrawing the grid (faster on older iPads).
+- `totalsOf(subtotal, tax, tip, discount?)` returns a `discount` field (0 without one). Sale state texts for part and over payments changed (see above).
+- Tests: 119 to 136; `e2e/touch.py` gains discount, next-sale, Repeat and Today checks by finger (109 to 129).
+
 ## 0.4.0 (2026-11-29)
 
 Fixes from the owner's first use on a real iPad.

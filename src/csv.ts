@@ -10,16 +10,16 @@ export function csvField(value: string): string {
 }
 
 /** The 0.2 columns first (spreadsheets made from older exports keep working), then the 0.3 ones. */
-const HEADER = ['Date (UTC)', 'Status', 'Amount', 'Currency', 'DOGE (exact)', 'Rate (per DOGE)', 'Rate source', 'Note', 'Transaction id', 'Network', 'Address', 'Demo', 'Items', 'Subtotal', 'Tax', 'Tip', 'Refund', 'Local time'];
+const HEADER = ['Date (UTC)', 'Status', 'Amount', 'Currency', 'DOGE (exact)', 'Rate (per DOGE)', 'Rate source', 'Note', 'Transaction id', 'Network', 'Address', 'Demo', 'Items', 'Subtotal', 'Tax', 'Tip', 'Refund', 'Local time', 'Discount'];
 
-function localIso(t: number): string {
-  const d = new Date(t);
+function localIso(tv: number): string {
+  const d = new Date(tv);
   const p = (n: number) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 
-function iso(t: number): string {
-  return new Date(t).toISOString().replace('T', ' ').slice(0, 19);
+function iso(tv: number): string {
+  return new Date(tv).toISOString().replace('T', ' ').slice(0, 19);
 }
 
 export function saleRow(s: Sale): string[] {
@@ -43,6 +43,7 @@ export function saleRow(s: Sale): string[] {
     s.tip ? formatScaled(BigInt(s.tip), decimalsOf(s.currency), 2) : '',
     s.refund ? 'yes' + (s.refund.note ? ': ' + s.refund.note : '') : '',
     localIso(s.createdAt),
+    s.discount ? formatScaled(BigInt(s.discount), decimalsOf(s.currency), 2) + (s.discountLabel && s.discountLabel.endsWith('%') ? ' (' + s.discountLabel + ')' : '') : '',
   ];
 }
 

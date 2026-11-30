@@ -7,6 +7,9 @@ import { sanitizeItems, type QuickItem } from './cart.js';
 import type { RateQuote } from './rate.js';
 import type { Sale } from './sale.js';
 import { isCurrency } from './money.js';
+import { sanitizeCategories, type Category } from './catalogue.js';
+import { isQuotaError, type ShopDb } from './db.js';
+import { startOfDay } from './sale.js';
 
 /**
  * Storage keys. These are the same as in Shop 0.1 and 0.2 (the till moved from /shop/ to /shop/app/ on the
@@ -21,6 +24,8 @@ export const KEYS = {
   ui: 'dogejs.shop.ui',
   /** 0.4: the sale in progress (cart, typed amount, the open sale), so a reload comes back to it. */
   session: 'dogejs.shop.session',
+  /** 0.6 without a database: the catalogue's categories. */
+  categories: 'dogejs.shop.categories',
 } as const;
 
 /** What a reload brings back: the cart, the typed amount and note, the open sale, a tip being chosen. */
@@ -29,7 +34,9 @@ export interface Session {
   entry: string;
   note: string;
   cart: { currency: string; lines: { key: string; itemId?: string; name: string; unit: string; qty: number }[] };
-  pending: { currency: string; lines: { name: string; qty: number; unit: string }[]; subtotal: string; note: string } | null;
+  pending: { currency: string; lines: { name: string; qty: number; unit: string }[]; subtotal: string; note: string; discount?: { kind: string; value: string } } | null;
+  /** 0.5: the discount on the sale being built. */
+  discount?: { kind: string; value: string };
   /** When it was saved (ms). Older than 12 hours: ignored. */
   at: number;
 }
@@ -52,7 +59,10 @@ function isSession(v: unknown): v is Session {
   }
   return true;
 }
+/** 0.5 kept at most this many sales in localStorage. From 0.6 (IndexedDB) there is no limit; it stays for 0.5 backups. */
 export const MAX_SALES = 2000;
+/** Days of sales the till keeps in memory (older days are read from the database when shown). */
+export const WINDOW_DAYS = 7;
 
 const DIGITS = /^\d{1,20}$/;
 const optDigits = (v: unknown) => v === undefined || (typeof v === 'string' && DIGITS.test(v));
@@ -77,7 +87,9 @@ export function isSale(v: unknown): v is Sale {
     optDigits(s.fiatMinor) &&
     optDigits(s.rateE8);
   if (!base) return false;
-  if (!optDigits(s.subtotal) || !optDigits(s.tax) || !optDigits(s.tip) || !optDigits(s.receivedKoinu)) return false;
+  if (!optDigits(s.subtotal) || !optDigits(s.tax) || !optDigits(s.tip) || !optDigits(s.receivedKoinu) || !optDigits(s.discount)) return false;
+  if (s.discountLabel !== undefined && (typeof s.discountLabel !== 'string' || s.discountLabel.length > 20)) return false;
+  if (s.bufferBp !== undefined && (typeof s.bufferBp !== 'number' || !Number.isInteger(s.bufferBp) || s.bufferBp < 0 || s.bufferBp > 500)) return false;
   if (s.expiresAt !== undefined && (typeof s.expiresAt !== 'number' || !Number.isFinite(s.expiresAt))) return false;
   if (s.lines !== undefined) {
     if (!Array.isArray(s.lines) || s.lines.length > 200) return false;
@@ -86,7 +98,16 @@ export function isSale(v: unknown): v is Sale {
       if (!o || typeof o.name !== 'string' || typeof o.qty !== 'number' || !Number.isInteger(o.qty) || o.qty < 1 || typeof o.unit !== 'string' || !DIGITS.test(o.unit)) return false;
     }
   }
-  if (s.txids !== undefined && (!Array.isArray(s.txids) || !s.txids.every((t) => typeof t === 'string'))) return false;
+  if (s.txids !== undefined && (!Array.isArray(s.txids) || !s.txids.every((tv) => typeof tv === 'string'))) return false;
+  if (s.staff !== undefined && (typeof s.staff !== 'string' || s.staff.length > 40)) return false;
+  if (s.updatedAt !== undefined && (typeof s.updatedAt !== 'number' || !Number.isFinite(s.updatedAt))) return false;
+  if (s.log !== undefined) {
+    if (!Array.isArray(s.log) || s.log.length > 60) return false;
+    for (const e of s.log as unknown[]) {
+      const o = e as Record<string, unknown> | null;
+      if (!o || typeof o.at !== 'number' || typeof o.ev !== 'string' || o.ev.length > 20 || (o.by !== undefined && typeof o.by !== 'string') || (o.note !== undefined && typeof o.note !== 'string')) return false;
+    }
+  }
   if (s.refund !== undefined) {
     const r = s.refund as Record<string, unknown> | null;
     if (!r || typeof r.at !== 'number' || typeof r.note !== 'string') return false;
@@ -99,17 +120,164 @@ export interface UiFlags {
   installHidden?: boolean;
   /** The "Installed" note was shown the first time Shop opened from the home screen. */
   installedSeen?: boolean;
+  /** 0.5: when shop data was last backed up from this browser (ms), and how many sales there were then. */
+  backupAt?: number;
+  backupSales?: number;
+  /** 0.6: who is serving (a staff id). */
+  serving?: string;
+  /** 0.6: the browser was asked to keep the data (persist()), and its answer. */
+  persistAsked?: number;
+  persisted?: boolean;
+  /** 0.6: the last automatic backup into a folder (ms) and the folder's name. */
+  folderAt?: number;
+  folderName?: string;
+  /** 0.6: the person skipped "Install Shop first". */
+  installFirstSkipped?: boolean;
+  /** 0.6: "Move this shop to the installed app" was put off (ms). */
+  moveLater?: number;
 }
 
+/** Bookkeeping kept in the database. */
+export interface Meta {
+  schema: number;
+  createdAt: number;
+  /** 0.6 moved the 0.5 data from localStorage: when, and what it found. */
+  migratedFrom?: '0.5' | null;
+  migratedAt?: number;
+  legacySales?: number;
+  legacyLen?: number;
+  /** The old localStorage copy was removed (after a backup and 30 days). */
+  legacyRemovedAt?: number;
+}
+
+export type StoreMode = 'idb' | 'local' | 'memory';
+
 /**
- * Everything this browser remembers. Every storage call is wrapped: when storage is missing, full or
- * blocked (private mode), the till keeps working from memory and `ok` turns false so the screen can say so.
+ * Everything this browser remembers. From 0.6 the shop's data (settings, catalogue, staff, every sale) lives in
+ * IndexedDB (db.ts) and the till works from an in-memory copy of the settings, the catalogue and the last
+ * WINDOW_DAYS days of sales; writes go to the database in order, in the background. Small, per-device things
+ * stay in localStorage: UI flags, the sale in progress, the free service's request log and the last rates.
+ *
+ * Without a database (`new Store(storage)`, tests, or IndexedDB refused) it works as 0.5 did, from localStorage.
+ * Every storage call is wrapped: when storage is missing, full or blocked (private mode), the till keeps working
+ * from memory and `ok` turns false so the screen can say so.
  */
 export class Store {
   ok = true;
+  /** The last failure was a full disk or quota. */
+  full = false;
+  /** Records that could not be read (damaged), found when opening. */
+  damaged = 0;
+  /** Why the database is not used, when it is not ('' = it is, or never tried). */
+  dbProblem = '';
+  /** Called after a background write fails (the till shows a notice). */
+  onProblem: (() => void) | null = null;
+  readonly mode: StoreMode;
   private mem = new Map<string, string>();
-  constructor(private readonly storage: StorageLike | null) {
+  private chain: Promise<void> = Promise.resolve();
+  private cache: { config: Config; categories: Category[]; items: QuickItem[]; sales: Sale[]; count: number; meta: Meta | null } | null = null;
+
+  constructor(private readonly storage: StorageLike | null, readonly db: ShopDb | null = null) {
     if (!storage) this.ok = false;
+    this.mode = db ? 'idb' : storage ? 'local' : 'memory';
+  }
+
+  /**
+   * Opens the shop's database: moves 0.5 data over from localStorage the first time (keeping the old copy),
+   * then loads the settings, catalogue and recent sales into memory. If the database cannot be used, the store
+   * works from localStorage as 0.5 did and `dbProblem` says why.
+   */
+  static async open(storage: StorageLike | null, db: ShopDb | null, now: number): Promise<Store> {
+    if (!db) return new Store(storage);
+    const st = new Store(storage, db);
+    try {
+      const meta = await migrateLegacy(storage, db, now);
+      await st.load(meta, now);
+      st.cleanupLegacy(now);
+      return st;
+    } catch (e) {
+      const legacy = new Store(storage);
+      legacy.dbProblem = e instanceof Error ? e.message : String(e);
+      try {
+        db.close();
+      } catch {
+        /* closed */
+      }
+      return legacy;
+    }
+  }
+
+  private async load(meta: Meta, now: number): Promise<void> {
+    const db = this.db as ShopDb;
+    const rawCfg = await db.get('config');
+    const cat = (await db.get<{ categories?: unknown; items?: unknown }>('catalogue')) ?? {};
+    const from = windowStart(now);
+    const recent = await db.salesBetween(from, Number.MAX_SAFE_INTEGER);
+    const open = await db.openSales();
+    const byId = new Map<string, Sale>();
+    let bad = 0;
+    for (const s of [...open, ...recent]) {
+      if (isSale(s)) byId.set(s.id, s);
+      else bad++;
+    }
+    let config = sanitizeConfig(rawCfg ?? DEFAULT_CONFIG);
+    let items = sanitizeItems(cat.items);
+    // No shop in the database, but one in localStorage (set up by a 0.5 tab after the move, or by a tool):
+    // that is the only shop there is, so it is used and written to the database.
+    if (!config.address) {
+      const legacy = sanitizeConfig(this.parse(KEYS.config) ?? DEFAULT_CONFIG);
+      if (legacy.address) {
+        config = legacy;
+        await db.set('config', config);
+        if (!items.length) {
+          items = sanitizeItems(this.parse(KEYS.items));
+          await db.set('catalogue', { categories: sanitizeCategories(cat.categories), items });
+        }
+      }
+    }
+    const count = await db.countSales();
+    // Sales but no shop address: the settings record is damaged.
+    if (count > 0 && !config.address) bad++;
+    this.damaged = bad;
+    this.cache = {
+      config,
+      categories: sanitizeCategories(cat.categories),
+      items,
+      sales: [...byId.values()].sort((a, b) => a.createdAt - b.createdAt),
+      count,
+      meta,
+    };
+  }
+
+  /** Reads everything from the database again (after a restore or the archive). */
+  async reload(now: number): Promise<void> {
+    if (!this.db) return;
+    await this.flush();
+    const meta = this.cache?.meta ?? (await this.db.get<Meta>('meta')) ?? { schema: 1, createdAt: now };
+    await this.load(meta, now);
+  }
+
+  /** Waits until every write made so far has reached the database. */
+  flush(): Promise<void> {
+    return this.chain;
+  }
+  private enqueue(fn: (db: ShopDb) => Promise<void>): void {
+    const db = this.db;
+    if (!db) return;
+    this.chain = this.chain.then(() => fn(db)).then(
+      () => {
+        if (!this.ok || this.full) {
+          this.ok = true;
+          this.full = false;
+          this.onProblem?.();
+        }
+      },
+      (e: unknown) => {
+        this.ok = false;
+        this.full = isQuotaError(e);
+        this.onProblem?.();
+      },
+    );
   }
 
   private read(key: string): string | null {
@@ -118,7 +286,7 @@ export class Store {
         const v = this.storage.getItem(key);
         if (v !== null || !this.mem.has(key)) return v;
       } catch {
-        this.ok = false;
+        if (!this.db) this.ok = false;
       }
     }
     return this.mem.get(key) ?? null;
@@ -129,43 +297,102 @@ export class Store {
     try {
       this.storage.setItem(key, value);
       return true;
-    } catch {
-      this.ok = false;
+    } catch (e) {
+      if (!this.db) {
+        this.ok = false;
+        this.full = isQuotaError(e);
+      }
       return false;
     }
   }
   private parse(key: string): unknown {
-    const t = this.read(key);
-    if (t === null) return null;
+    const tx = this.read(key);
+    if (tx === null) return null;
     try {
-      return JSON.parse(t);
+      return JSON.parse(tx);
     } catch {
       return null;
     }
   }
 
   loadConfig(): Config {
+    if (this.cache) return this.cache.config;
     return sanitizeConfig(this.parse(KEYS.config) ?? DEFAULT_CONFIG);
   }
   saveConfig(c: Config): boolean {
+    if (this.cache) {
+      this.cache.config = c;
+      this.enqueue((db) => db.set('config', c));
+      // A copy stays in localStorage: the product page reads it to say "Open your till".
+      this.write(KEYS.config, JSON.stringify(c));
+      return this.ok;
+    }
     return this.write(KEYS.config, JSON.stringify(c));
   }
   /** True when a till was set up in this browser (by any version). */
   hasShop(): boolean {
     return this.loadConfig().address !== '';
   }
+  /** Sales in memory: all of them without a database; the last WINDOW_DAYS days and open ones with it. */
   loadSales(): Sale[] {
+    if (this.cache) return this.cache.sales.slice();
     const v = this.parse(KEYS.sales);
     return Array.isArray(v) ? v.filter(isSale) : [];
   }
+  /** Saves the whole list (0.5 behaviour; with a database: every sale in it is written). */
   saveSales(sales: readonly Sale[]): boolean {
+    if (this.cache) {
+      this.cache.sales = sales.slice();
+      this.putSales(sales);
+      return this.ok;
+    }
     return this.write(KEYS.sales, JSON.stringify(sales.slice(-MAX_SALES)));
   }
+  /** Writes these sales (new or changed). Without a database, `all` is the list saved to localStorage. */
+  putSales(changed: readonly Sale[], all?: readonly Sale[]): boolean {
+    if (!this.db) return all ? this.saveSales(all) : true;
+    if (!changed.length) return this.ok;
+    if (this.cache && all) this.cache.sales = all.slice();
+    const list = changed.slice();
+    this.enqueue(async (db) => {
+      await db.putSales(list);
+      if (this.cache) this.cache.count = await db.countSales();
+    });
+    return this.ok;
+  }
+  /** How many sales this browser keeps (all of them, also the ones not in memory). */
+  salesCount(): number {
+    return this.cache ? Math.max(this.cache.count, this.cache.sales.length) : this.loadSales().length;
+  }
   loadItems(): QuickItem[] {
+    if (this.cache) return this.cache.items.slice();
     return sanitizeItems(this.parse(KEYS.items));
   }
   saveItems(items: readonly QuickItem[]): boolean {
+    if (this.cache) {
+      this.cache.items = items.slice();
+      this.saveCatalogue();
+      return this.ok;
+    }
     return this.write(KEYS.items, JSON.stringify(items));
+  }
+  loadCategories(): Category[] {
+    if (this.cache) return this.cache.categories.slice();
+    return sanitizeCategories(this.parse(KEYS.categories));
+  }
+  saveCategories(c: readonly Category[]): boolean {
+    if (this.cache) {
+      this.cache.categories = c.slice();
+      this.saveCatalogue();
+      return this.ok;
+    }
+    return this.write(KEYS.categories, JSON.stringify(c));
+  }
+  private saveCatalogue(): void {
+    const c = this.cache;
+    if (!c) return;
+    const value = { categories: c.categories, items: c.items };
+    this.enqueue((db) => db.set('catalogue', value));
   }
   loadUi(): UiFlags {
     const v = this.parse(KEYS.ui) as Record<string, unknown> | null;
@@ -173,11 +400,23 @@ export class Store {
     if (v && typeof v === 'object') {
       if (v.installHidden === true) f.installHidden = true;
       if (v.installedSeen === true) f.installedSeen = true;
+      if (typeof v.backupAt === 'number' && Number.isFinite(v.backupAt)) f.backupAt = v.backupAt;
+      if (typeof v.backupSales === 'number' && Number.isInteger(v.backupSales) && v.backupSales >= 0) f.backupSales = v.backupSales;
+      if (typeof v.serving === 'string' && v.serving.length <= 40) f.serving = v.serving;
+      if (typeof v.persistAsked === 'number') f.persistAsked = v.persistAsked;
+      if (typeof v.persisted === 'boolean') f.persisted = v.persisted;
+      if (typeof v.folderAt === 'number') f.folderAt = v.folderAt;
+      if (typeof v.folderName === 'string') f.folderName = v.folderName.slice(0, 80);
+      if (v.installFirstSkipped === true) f.installFirstSkipped = true;
+      if (typeof v.moveLater === 'number') f.moveLater = v.moveLater;
     }
     return f;
   }
   saveUi(f: UiFlags): boolean {
     return this.write(KEYS.ui, JSON.stringify(f));
+  }
+  patchUi(p: Partial<UiFlags>): void {
+    this.saveUi({ ...this.loadUi(), ...p });
   }
   loadSession(now: number): Session | null {
     const v = this.parse(KEYS.session);
@@ -205,7 +444,17 @@ export class Store {
   saveRates(rates: Partial<Record<string, RateQuote>>): boolean {
     return this.write(KEYS.rates, JSON.stringify(rates));
   }
+  /** Deletes every sale (and the archive). */
   clearSales(): boolean {
+    if (this.cache) {
+      this.cache.sales = [];
+      this.cache.count = 0;
+      this.enqueue(async (db) => {
+        await db.clearSales();
+        await db.clearArchive();
+      });
+      return this.ok;
+    }
     this.mem.delete(KEYS.sales);
     if (!this.storage) return false;
     try {
@@ -216,4 +465,102 @@ export class Store {
       return false;
     }
   }
+  meta(): Meta | null {
+    return this.cache?.meta ?? null;
+  }
+
+  /**
+   * The 0.5 copy in localStorage is kept after the move until it is safe to drop: 30 days later and after a
+   * backup made since the move. Then the sales and items keys are removed (the settings copy stays).
+   */
+  cleanupLegacy(now: number): void {
+    const m = this.cache?.meta;
+    if (!m || !m.migratedAt || m.legacyRemovedAt || !this.storage) return;
+    const ui = this.loadUi();
+    if (now - m.migratedAt < 30 * 86_400_000 || !ui.backupAt || ui.backupAt < m.migratedAt) return;
+    try {
+      this.storage.removeItem(KEYS.sales);
+      this.storage.removeItem(KEYS.items);
+    } catch {
+      return;
+    }
+    const next: Meta = { ...m, legacyRemovedAt: now };
+    if (this.cache) this.cache.meta = next;
+    this.enqueue((db) => db.set('meta', next));
+  }
+}
+
+/** Start of the first day kept in memory. */
+export function windowStart(now: number): number {
+  const d = new Date(startOfDay(now));
+  d.setDate(d.getDate() - (WINDOW_DAYS - 1));
+  return d.getTime();
+}
+
+export class MigrationError extends Error {}
+
+/**
+ * The first time 0.6 opens: the 0.5 data in localStorage (settings, items, every sale) is written to the
+ * database, read back and compared record by record. Only then is the move recorded (meta). The localStorage
+ * copy is left in place. Any difference throws, nothing is recorded, and the till keeps using localStorage.
+ * Later opens: sales that an old 0.5 tab added to localStorage after the move are brought over too.
+ */
+export async function migrateLegacy(storage: StorageLike | null, db: ShopDb, now: number): Promise<Meta> {
+  const read = (k: string) => {
+    try {
+      return storage?.getItem(k) ?? null;
+    } catch {
+      return null;
+    }
+  };
+  const parse = (t: string | null): unknown => {
+    if (t === null) return null;
+    try {
+      return JSON.parse(t);
+    } catch {
+      return null;
+    }
+  };
+  const meta = await db.get<Meta>('meta');
+  const salesText = read(KEYS.sales);
+  if (meta && typeof meta.schema === 'number') {
+    if (meta.migratedFrom === '0.5' && !meta.legacyRemovedAt && salesText && salesText.length !== meta.legacyLen) {
+      const raw = parse(salesText);
+      const late = Array.isArray(raw) ? raw.filter(isSale).filter((s) => s.createdAt >= (meta.migratedAt ?? 0) - 60_000) : [];
+      const missing: Sale[] = [];
+      for (const s of late) if (!(await db.getSale(s.id))) missing.push(s);
+      if (missing.length) await db.putSales(missing);
+      const next = { ...meta, legacyLen: salesText.length };
+      await db.set('meta', next);
+      return next;
+    }
+    return meta;
+  }
+  const cfgText = read(KEYS.config);
+  const itemsText = read(KEYS.items);
+  const rawSales = parse(salesText);
+  const sales = Array.isArray(rawSales) ? rawSales.filter(isSale) : [];
+  const has = cfgText !== null || itemsText !== null || sales.length > 0;
+  const next: Meta = { schema: 1, createdAt: now };
+  if (has) {
+    const config = sanitizeConfig(parse(cfgText) ?? DEFAULT_CONFIG);
+    const items = sanitizeItems(parse(itemsText));
+    const categories = sanitizeCategories(parse(read(KEYS.categories)));
+    await db.set('config', config);
+    await db.set('catalogue', { categories, items });
+    await db.putSales(sales);
+    // Read everything back before recording the move.
+    const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+    if (!same(await db.get('config'), config)) throw new MigrationError('settings did not read back the same');
+    const cat = await db.get<{ items: unknown }>('catalogue');
+    if (!same(cat?.items, items)) throw new MigrationError('items did not read back the same');
+    for (const s of sales) if (!same(await db.getSale(s.id), s)) throw new MigrationError('a sale did not read back the same');
+    if ((await db.countSales()) < new Set(sales.map((s) => s.id)).size) throw new MigrationError('fewer sales after the move');
+    next.migratedFrom = '0.5';
+    next.migratedAt = now;
+    next.legacySales = sales.length;
+    next.legacyLen = salesText?.length ?? 0;
+  } else next.migratedFrom = null;
+  await db.set('meta', next);
+  return next;
 }

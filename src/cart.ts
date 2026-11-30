@@ -3,8 +3,10 @@
  * cents for fiat, koinu for DOGE. Percentages are basis points (1% = 100). Rounding is half up, in integers.
  */
 import { formatDogeText, formatFiat, isCurrency, isFiat, parseScaled, type Currency } from './money.js';
+import { t } from './i18n.js';
 
-export const MAX_ITEMS = 24;
+/** Items in the catalogue (0.6: a whole catalogue with categories; 0.5 had 24 quick items). */
+export const MAX_ITEMS = 2000;
 export const MAX_QTY = 999;
 export const MAX_LINES = 60;
 /** Calm button colours for quick items (names, the page maps them to its palette). */
@@ -18,6 +20,26 @@ export interface QuickItem {
   price: string;
   currency: Currency;
   colour: ItemColour;
+  /* 0.6.0: the catalogue (all optional, so 0.5 items read as they are) */
+  /** Category id (none: "Other"). */
+  category?: string;
+  /** A short code staff can type in the search ("FW", "123"). */
+  code?: string;
+  /** Sizes or variants, each with its own price; tapping the item then asks which one. */
+  variants?: Variant[];
+  /** Open price: the till asks for the price each time (the price above is only a suggestion, may be 0). */
+  askPrice?: boolean;
+  /** On the Favourites tab. */
+  favourite?: boolean;
+  /** Kept in the catalogue but not shown on the till. */
+  hidden?: boolean;
+}
+
+/** A size or variant of an item, with its own price (minor units). */
+export interface Variant {
+  id: string;
+  name: string;
+  price: string;
 }
 
 export interface CartLine {
@@ -48,10 +70,10 @@ export function moneyText(minor: bigint, c: Currency): string {
 
 /** Parses a typed price ("3.5", "3,50") into minor units of `c`; null when not a positive amount with at most 2 decimals. */
 export function parsePrice(text: string, c: Currency): bigint | null {
-  const t = text.trim().replace(',', '.');
-  const two = parseScaled(t, 2);
+  const tv = text.trim().replace(',', '.');
+  const two = parseScaled(tv, 2);
   if (two === null || two <= 0n) return null;
-  const v = parseScaled(t, decimalsOf(c));
+  const v = parseScaled(tv, decimalsOf(c));
   if (v === null || v > 10n ** 17n) return null;
   return v;
 }
@@ -66,9 +88,14 @@ export function emptyCart(currency: Currency): Cart {
   return { currency, lines: [] };
 }
 
-/** Adds one of a quick item (or one more, when it is already in the cart). Items in another currency are refused. */
-export function addItem(cart: Cart, item: QuickItem): Cart {
+/**
+ * Adds one of a quick item (or one more, when it is already in the cart). Items in another currency are refused.
+ * With a variant, the line is "Latte (Large)" at the variant's price, counted apart from the other sizes.
+ */
+export function addItem(cart: Cart, item: QuickItem, variant?: Variant): Cart {
   if (item.currency !== cart.currency) return cart;
+  if (variant) item = { ...item, id: item.id + ':' + variant.id, name: item.name + ' (' + variant.name + ')', price: variant.price };
+  if (BigInt(item.price) <= 0n) return cart;
   const i = cart.lines.findIndex((l) => l.itemId === item.id);
   if (i >= 0) {
     const l = cart.lines[i] as CartLine;
@@ -82,7 +109,7 @@ export function addItem(cart: Cart, item: QuickItem): Cart {
 }
 
 /** Adds a typed amount as its own line. */
-export function addCustom(cart: Cart, unit: bigint, name = 'Amount'): Cart {
+export function addCustom(cart: Cart, unit: bigint, name = t('till.amount2')): Cart {
   if (unit <= 0n || cart.lines.length >= MAX_LINES) return cart;
   return { ...cart, lines: [...cart.lines, { key: newKey(), name, unit, qty: 1 }] };
 }
@@ -99,9 +126,9 @@ export function lineTotal(l: Pick<CartLine, 'unit' | 'qty'>): bigint {
 }
 
 export function subtotalOf(lines: readonly Pick<CartLine, 'unit' | 'qty'>[]): bigint {
-  let t = 0n;
-  for (const l of lines) t += lineTotal(l);
-  return t;
+  let tv = 0n;
+  for (const l of lines) tv += lineTotal(l);
+  return tv;
 }
 
 export function itemCount(cart: Cart): number {
@@ -120,8 +147,37 @@ export interface Tax {
   included: boolean;
 }
 
+/** A discount on one sale: a percentage (basis points, 1000 = 10%) or a fixed amount (minor units). */
+export type Discount = { kind: 'pct'; bp: number } | { kind: 'amt'; minor: bigint };
+
+/** Largest percentage discount: 100%. */
+export const MAX_DISCOUNT_BP = 10_000;
+
+/** The discount on a subtotal, rounded half up, never more than the subtotal (0 for none or a bad value). */
+export function discountOf(subtotal: bigint, d: Discount | null | undefined): bigint {
+  if (!d || subtotal <= 0n) return 0n;
+  if (d.kind === 'pct') {
+    if (!Number.isInteger(d.bp) || d.bp <= 0) return 0n;
+    return mulDivRound(subtotal, BigInt(Math.min(d.bp, MAX_DISCOUNT_BP)), 10_000n);
+  }
+  if (d.minor <= 0n) return 0n;
+  return d.minor > subtotal ? subtotal : d.minor;
+}
+
+/** "10%" or "$2.00" for a discount. */
+export function discountLabel(d: Discount, c: Currency): string {
+  if (d.kind === 'pct') {
+    const whole = Math.floor(d.bp / 100);
+    const frac = String(d.bp % 100).padStart(2, '0').replace(/0+$/, '');
+    return (frac ? `${whole}.${frac}` : String(whole)) + '%';
+  }
+  return moneyText(d.minor, c);
+}
+
 export interface CartTotals {
   subtotal: bigint;
+  /** Taken off the subtotal before tax and tip (0 = none). */
+  discount: bigint;
   /** Tax amount: added on top, or the part of the subtotal that is tax when `included`. */
   tax: bigint;
   taxIncluded: boolean;
@@ -144,10 +200,16 @@ export function tipFromPercent(subtotal: bigint, percent: number): bigint {
   return mulDivRound(subtotal, BigInt(percent), 100n);
 }
 
-export function totalsOf(subtotal: bigint, tax: Tax, tip = 0n): CartTotals {
-  const t = taxOf(subtotal, tax);
+/**
+ * Totals of a sale. A discount comes off the subtotal first; tax is worked out on what is left (added, or the
+ * part of it that is tax when prices include it); the tip is added last.
+ */
+export function totalsOf(subtotal: bigint, tax: Tax, tip = 0n, discount: Discount | null = null): CartTotals {
+  const off = discountOf(subtotal, discount);
+  const net = subtotal - off;
+  const tv = taxOf(net, tax);
   const safeTip = tip > 0n ? tip : 0n;
-  return { subtotal, tax: t, taxIncluded: tax.included, tip: safeTip, total: subtotal + (tax.included ? 0n : t) + safeTip };
+  return { subtotal, discount: off, tax: tv, taxIncluded: tax.included, tip: safeTip, total: net + (tax.included ? 0n : tv) + safeTip };
 }
 
 /** Tip choices offered on the customer screen. */
@@ -164,29 +226,69 @@ export function sanitizeItems(raw: unknown): QuickItem[] {
   if (!Array.isArray(raw)) return [];
   const out: QuickItem[] = [];
   const ids = new Set<string>();
+  const money = (v: unknown, zeroOk: boolean) => typeof v === 'string' && /^\d{1,18}$/.test(v) && (zeroOk || BigInt(v) > 0n);
   for (const r of raw) {
     if (out.length >= MAX_ITEMS) break;
     if (!r || typeof r !== 'object') continue;
     const o = r as Record<string, unknown>;
     if (typeof o.id !== 'string' || !/^[\w-]{1,40}$/.test(o.id) || ids.has(o.id)) continue;
     if (typeof o.name !== 'string' || !cleanName(o.name)) continue;
-    if (typeof o.price !== 'string' || !/^\d{1,18}$/.test(o.price) || BigInt(o.price) <= 0n) continue;
+    const ask = o.askPrice === true;
+    if (!money(o.price, ask)) continue;
     if (!isCurrency(o.currency)) continue;
     const colour = ITEM_COLOURS.includes(o.colour as ItemColour) ? (o.colour as ItemColour) : '';
     ids.add(o.id);
-    out.push({ id: o.id, name: cleanName(o.name), price: o.price, currency: o.currency, colour });
+    const it: QuickItem = { id: o.id, name: cleanName(o.name), price: o.price as string, currency: o.currency, colour };
+    if (typeof o.category === 'string' && /^[\w-]{1,40}$/.test(o.category)) it.category = o.category;
+    if (typeof o.code === 'string' && cleanName(o.code, 12)) it.code = cleanName(o.code, 12);
+    if (Array.isArray(o.variants)) {
+      const vs: Variant[] = [];
+      for (const v of o.variants.slice(0, 12)) {
+        const x = v as Record<string, unknown> | null;
+        if (x && typeof x.id === 'string' && /^[\w-]{1,40}$/.test(x.id) && typeof x.name === 'string' && cleanName(x.name, 24) && money(x.price, false) && !vs.some((y) => y.id === x.id)) vs.push({ id: x.id, name: cleanName(x.name, 24), price: x.price as string });
+      }
+      if (vs.length) it.variants = vs;
+    }
+    if (ask) it.askPrice = true;
+    if (o.favourite === true) it.favourite = true;
+    if (o.hidden === true) it.hidden = true;
+    out.push(it);
   }
   return out;
 }
 
 /** The demo's quick items (a small cafe), in US dollars. */
 export const DEMO_ITEMS: QuickItem[] = [
-  { id: 'd1', name: 'Espresso', price: '300', currency: 'USD', colour: 'yellow' },
-  { id: 'd2', name: 'Flat white', price: '450', currency: 'USD', colour: 'yellow' },
-  { id: 'd3', name: 'Tea', price: '325', currency: 'USD', colour: 'green' },
-  { id: 'd4', name: 'Croissant', price: '375', currency: 'USD', colour: 'red' },
-  { id: 'd5', name: 'Muffin', price: '350', currency: 'USD', colour: 'red' },
-  { id: 'd6', name: 'Sandwich', price: '895', currency: 'USD', colour: 'blue' },
-  { id: 'd7', name: 'Orange juice', price: '400', currency: 'USD', colour: 'purple' },
-  { id: 'd8', name: 'Cookie', price: '225', currency: 'USD', colour: 'grey' },
+  { id: 'd1', name: 'Espresso', price: '300', currency: 'USD', colour: 'yellow' }, // i18n-ignore (demo data)
+  { id: 'd2', name: 'Flat white', price: '450', currency: 'USD', colour: 'yellow' }, // i18n-ignore (demo data)
+  { id: 'd3', name: 'Tea', price: '325', currency: 'USD', colour: 'green' }, // i18n-ignore (demo data)
+  { id: 'd4', name: 'Croissant', price: '375', currency: 'USD', colour: 'red' }, // i18n-ignore (demo data)
+  { id: 'd5', name: 'Muffin', price: '350', currency: 'USD', colour: 'red' }, // i18n-ignore (demo data)
+  { id: 'd6', name: 'Sandwich', price: '895', currency: 'USD', colour: 'blue' }, // i18n-ignore (demo data)
+  { id: 'd7', name: 'Orange juice', price: '400', currency: 'USD', colour: 'purple' }, // i18n-ignore (demo data)
+  { id: 'd8', name: 'Cookie', price: '225', currency: 'USD', colour: 'grey' }, // i18n-ignore (demo data)
 ];
+
+/**
+ * A cart with the lines of an earlier sale ("Repeat"): lines that match a current item (same name and currency)
+ * become that item at today's price, so tapping it again adds to them; the rest come back as they were sold.
+ * Null when the sale was in another currency than `currency` or had no lines.
+ */
+export function repeatCart(lines: readonly { name: string; qty: number; unit: string }[] | undefined, saleCurrency: Currency, items: readonly QuickItem[], currency: Currency): Cart | null {
+  if (!lines || lines.length === 0 || saleCurrency !== currency) return null;
+  let cart = emptyCart(currency);
+  for (const l of lines.slice(0, MAX_LINES)) {
+    const it = items.find((i) => i.name === l.name && i.currency === currency);
+    const qty = Math.max(1, Math.min(MAX_QTY, Math.floor(l.qty)));
+    if (it) {
+      cart = addItem(cart, it);
+      const line = cart.lines.find((x) => x.itemId === it.id);
+      if (line) cart = setQty(cart, line.key, line.qty - 1 + qty);
+    } else if (/^\d{1,18}$/.test(l.unit) && BigInt(l.unit) > 0n) {
+      cart = addCustom(cart, BigInt(l.unit), cleanName(l.name) || t('till.amount2'));
+      const last = cart.lines[cart.lines.length - 1];
+      if (last) cart = setQty(cart, last.key, qty);
+    }
+  }
+  return cart.lines.length ? cart : null;
+}

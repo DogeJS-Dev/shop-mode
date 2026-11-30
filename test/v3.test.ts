@@ -57,7 +57,7 @@ describe('cart math (integer minor units)', () => {
     expect(taxOf(1100n, { bp: 1000, included: true })).toBe(100n); // 1100 - 1000
     expect(taxOf(999n, { bp: 2000, included: true })).toBe(166n); // 999 - 832.5->833
     const t = totalsOf(1000n, { bp: 825, included: false }, 150n);
-    expect(t).toEqual({ subtotal: 1000n, tax: 83n, taxIncluded: false, tip: 150n, total: 1233n });
+    expect(t).toEqual({ subtotal: 1000n, discount: 0n, tax: 83n, taxIncluded: false, tip: 150n, total: 1233n });
     expect(totalsOf(1100n, { bp: 1000, included: true }).total).toBe(1100n);
   });
   it('tips are a percent of the subtotal before tax', () => {
@@ -89,7 +89,8 @@ describe('cart math (integer minor units)', () => {
     const s = sanitizeItems(raw);
     expect(s.map((i) => i.id)).toEqual(['a', 'e']);
     expect(s[1]!.colour).toBe('');
-    expect(sanitizeItems(Array.from({ length: 40 }, (_, i) => item('i' + i, '100'))).length).toBe(MAX_ITEMS);
+    // 0.6: the catalogue holds up to MAX_ITEMS (2000) items
+    expect(sanitizeItems(Array.from({ length: MAX_ITEMS + 40 }, (_, i) => item('i' + i, '100'))).length).toBe(MAX_ITEMS);
   });
 });
 
@@ -108,7 +109,7 @@ describe('sale state machine (0.3)', () => {
   it('Underpaid says how much more is needed; an exact top-up pays', () => {
     let s = mk({ koinu: '1000000001' });
     s = transition(s, { type: 'partial', receivedKoinu: '600000000', txids: ['p1'] });
-    expect(saleState(s).text).toBe('Underpaid: 4.00000001 DOGE more needed.');
+    expect(saleState(s).text).toBe('Part paid: 4.00000001 DOGE still to come. The QR code now asks only for the rest.');
     s = transition(s, { type: 'partial', receivedKoinu: '1100000000', txids: ['p1', 'p2'] });
     expect(saleState(s).kind).toBe('overpaid');
     s = transition(s, { type: 'seen', txid: 'p2', confirmations: 1, at: 9, txids: ['p1', 'p2'] });
@@ -326,7 +327,7 @@ describe('history, receipts and CSV', () => {
   it('CSV keeps the 0.2 columns first and adds items, subtotal, tax, tip, refund', () => {
     const csv = salesToCsv(sales.slice(0, 3));
     const [head, first, , third] = csv.replace('﻿', '').split('\r\n');
-    expect(head).toBe('Date (UTC),Status,Amount,Currency,DOGE (exact),Rate (per DOGE),Rate source,Note,Transaction id,Network,Address,Demo,Items,Subtotal,Tax,Tip,Refund,Local time');
+    expect(head).toBe('Date (UTC),Status,Amount,Currency,DOGE (exact),Rate (per DOGE),Rate source,Note,Transaction id,Network,Address,Demo,Items,Subtotal,Tax,Tip,Refund,Local time,Discount');
     expect(first).toContain(',2 x Tea @ 5.00,10.00,0.83,1.50,,');
     expect(third).toContain(',yes: cash back,');
   });

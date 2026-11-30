@@ -27,7 +27,7 @@ export class DemoSource implements Source {
     return 'testnet';
   }
   async getAddressTransactions(address: string): Promise<SeenTx[]> {
-    return this.txs.filter((t) => t.outputs.some((o) => o.address === address)).map((t) => ({ ...t, status: { ...t.status } }));
+    return this.txs.filter((tv) => tv.outputs.some((o) => o.address === address)).map((tv) => ({ ...tv, status: { ...tv.status } }));
   }
   /** Adds the simulated payment and returns its (fake) txid. */
   pay(address: string, koinu: bigint, confirmAfterMs = 0, schedule: (fn: () => void, ms: number) => void = (fn, ms) => void setTimeout(fn, ms)): string {

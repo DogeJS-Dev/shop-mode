@@ -4,6 +4,7 @@
  * ("price E8"). No floating point touches money anywhere in this package.
  */
 import { isFiat, type FiatCurrency } from '../shared/rate.js';
+import { t } from './i18n.js';
 export { FIAT_CURRENCIES, RATE_SCALE, isFiat, parsePriceE8, type FiatCurrency } from '../shared/rate.js';
 
 export const KOINU_PER_DOGE = 100_000_000n;
@@ -19,12 +20,12 @@ export function isCurrency(v: unknown): v is Currency {
 }
 
 export const CURRENCY_LABEL: Record<Currency, string> = {
-  USD: 'US dollar (USD)',
-  CAD: 'Canadian dollar (CAD)',
-  EUR: 'Euro (EUR)',
-  GBP: 'British pound (GBP)',
-  AUD: 'Australian dollar (AUD)',
-  DOGE: 'DOGE only',
+  USD: t('currency.usDollarUsd'),
+  CAD: t('currency.canadianDollarCad'),
+  EUR: t('currency.euroEur'),
+  GBP: t('currency.britishPoundGbp'),
+  AUD: t('currency.australianDollarAud'),
+  DOGE: t('till.dogeOnly'),
 };
 export const CURRENCY_SYMBOL: Record<FiatCurrency, string> = { USD: '$', CAD: 'CA$', EUR: '€', GBP: '£', AUD: 'A$' };
 

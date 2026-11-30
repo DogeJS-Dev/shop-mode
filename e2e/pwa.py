@@ -97,7 +97,10 @@ with sync_playwright() as p:
     check('offline: the sale says to check the wallet', 'Offline' in pg.inner_text('#sh-state-text'), pg.inner_text('#sh-state-text'))
     pg.click('#sh-mark')
     check('offline: marked paid', pg.inner_text('#sh-paid-title') == 'Marked paid')
-    sales = json.loads(pg.evaluate("localStorage.getItem('dogejs.shop.sales')"))
+    # 0.6: sales are in IndexedDB; read back from the database itself (not the till's memory)
+    pg.wait_for_timeout(300)
+    sales = pg.evaluate("""async () => { const r = indexedDB.open('dogejs-shop'); const db = await new Promise(ok => r.onsuccess = () => ok(r.result));
+      return new Promise(ok => { const q = db.transaction('sales').objectStore('sales').index('createdAt').getAll(); q.onsuccess = () => { db.close(); ok(q.result); }; }); }""")
     check('offline: sale saved, flagged as marked offline', sales[-1]['status'] == 'marked' and sales[-1].get('offline') is True)
     c.set_offline(False)
     cdp.send('Network.emulateNetworkConditions', {'offline': False, 'latency': 0, 'downloadThroughput': -1, 'uploadThroughput': -1})
@@ -116,6 +119,8 @@ with sync_playwright() as p:
     pg.goto(B + '/shop/', wait_until='networkidle')
     # 0.4: the product page (rebuilt by another round) links to the till and to its install sheet
     check('/shop/ is the product page linking to the till and to ?go=install', pg.locator('a[href="app/"]').count() > 0 and pg.locator('a[href="app/?go=install"]').count() > 0)
+    # A 0.2 till upgrading: only localStorage (0.6 has not run, so there is no database yet)
+    pg.evaluate("new Promise(ok => { const r = indexedDB.deleteDatabase('dogejs-shop'); r.onsuccess = r.onerror = r.onblocked = () => ok(1); })")
     pg.evaluate("""localStorage.clear(); localStorage.setItem('dogejs.shop.config', '{"version":1,"address":"nUCAGGgZEPN1QyknmQe1oAku817bQAFKFt","network":"testnet","currency":"DOGE","shopName":"Old Shop","server":"","confirmations":1,"manualRates":{},"theme":"dark"}');
                    localStorage.setItem('dogejs.shop.sales', JSON.stringify([{id:'x1',createdAt:Date.now()-60000,status:'paid',address:'nUCAGGgZEPN1QyknmQe1oAku817bQAFKFt',network:'testnet',currency:'DOGE',baseKoinu:'500000000',tag:1,koinu:'500000001',note:'old',needConfirmations:1}]));""")
     pg.reload(wait_until='networkidle')
@@ -180,7 +185,7 @@ with sync_playwright() as p:
         open(swp, 'w').write(new_sw)
         pg.evaluate('navigator.serviceWorker.getRegistration().then(r => r.update())')
         pg.wait_for_selector('#sh-update', timeout=8000)
-        check('update: "Update available" banner with Reload', 'Update available' in pg.inner_text('#sh-update'))
+        check('update: "A new version is ready" banner with Reload (0.6: also starts by itself when idle)', 'new version is ready' in pg.inner_text('#sh-update'))
         pg.evaluate('window.__before = 1')
         pg.click('#sh-update-go')
         reloaded = False

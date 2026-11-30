@@ -2,6 +2,7 @@
 import { moneyText } from './cart.js';
 import { formatDogeText, isFiat, type Currency, type FiatCurrency } from './money.js';
 import { counts, startOfDay, startOfNextDay, type Sale } from './sale.js';
+import { t } from './i18n.js';
 
 export interface DayReport {
   dayStart: number;
@@ -13,6 +14,12 @@ export interface DayReport {
   fiat: Partial<Record<FiatCurrency, bigint>>;
   tips: Partial<Record<Currency, bigint>>;
   tax: Partial<Record<Currency, bigint>>;
+  /** Discounts given, by currency (0.5). */
+  discounts: Partial<Record<Currency, bigint>>;
+  /** Takings by who served (staff names on), in `main`, most first. */
+  staff: { name: string; count: number; amount: bigint }[];
+  /** What sold, by item name, most sold first: quantity, and the amount (line totals before discounts) in `main` when the sale was in it. */
+  items: { name: string; qty: number; amount: bigint }[];
   /** The currency the headline is in: the only fiat currency of the day, else DOGE. */
   main: Currency;
   /** Headline total in `main` (minor units: cents, or koinu). */
@@ -37,8 +44,11 @@ function add<K extends string>(m: Partial<Record<K, bigint>>, k: K, v: bigint): 
 
 /** The report for the local day containing `day`. */
 export function dayReport(sales: readonly Sale[], day: number): DayReport {
-  const dayStart = startOfDay(day);
-  const dayEnd = startOfNextDay(day);
+  return rangeReport(sales, startOfDay(day), startOfNextDay(day));
+}
+
+/** The report for sales with from <= createdAt < to (a day, a month). `byHour` is by hour of day. */
+export function rangeReport(sales: readonly Sale[], dayStart: number, dayEnd: number): DayReport {
   const inDay = sales.filter((s) => s.createdAt >= dayStart && s.createdAt < dayEnd);
   const good = inDay.filter(counts);
   const fiats = new Set<FiatCurrency>();
@@ -57,6 +67,9 @@ export function dayReport(sales: readonly Sale[], day: number): DayReport {
     fiat: {},
     tips: {},
     tax: {},
+    discounts: {},
+    items: [],
+    staff: [],
     main,
     mainTotal: 0n,
     average: 0n,
@@ -67,11 +80,27 @@ export function dayReport(sales: readonly Sale[], day: number): DayReport {
     refunded: inDay.filter((s) => s.refund).length,
     markedByHand: good.filter((s) => s.status === 'marked').length,
   };
+  const byItem = new Map<string, { name: string; qty: number; amount: bigint }>();
+  const byStaff = new Map<string, { name: string; count: number; amount: bigint }>();
   for (const s of good) {
+    if (s.staff) {
+      const p = byStaff.get(s.staff) ?? { name: s.staff, count: 0, amount: 0n };
+      p.count += 1;
+      p.amount += amountIn(s);
+      byStaff.set(s.staff, p);
+    }
     r.koinu += BigInt(s.koinu);
     if (isFiat(s.currency) && s.fiatMinor !== undefined) add(r.fiat, s.currency, BigInt(s.fiatMinor));
     if (s.tip) add(r.tips, s.currency, BigInt(s.tip));
     if (s.tax) add(r.tax, s.currency, BigInt(s.tax));
+    if (s.discount) add(r.discounts, s.currency, BigInt(s.discount));
+    for (const l of s.lines ?? []) {
+      const k = l.name;
+      const it = byItem.get(k) ?? { name: k, qty: 0, amount: 0n };
+      it.qty += l.qty;
+      if (s.currency === main) it.amount += BigInt(l.unit) * BigInt(l.qty);
+      byItem.set(k, it);
+    }
     const a = amountIn(s);
     r.mainTotal += a;
     const h = r.byHour[new Date(s.createdAt).getHours()] as { amount: bigint; count: number };
@@ -80,6 +109,8 @@ export function dayReport(sales: readonly Sale[], day: number): DayReport {
     r.first = Math.min(r.first ?? Infinity, s.createdAt);
     r.last = Math.max(r.last ?? 0, s.createdAt);
   }
+  r.items = [...byItem.values()].sort((a, b) => b.qty - a.qty || (b.amount > a.amount ? 1 : b.amount < a.amount ? -1 : 0) || a.name.localeCompare(b.name));
+  r.staff = [...byStaff.values()].sort((a, b) => (b.amount > a.amount ? 1 : b.amount < a.amount ? -1 : a.name.localeCompare(b.name)));
   if (r.count) r.average = (r.mainTotal * 2n + BigInt(r.count)) / (2n * BigInt(r.count));
   return r;
 }
@@ -110,24 +141,35 @@ export function hourRange(r: DayReport): [number, number] {
 }
 
 /** The "Close the day" summary as plain lines (printed and shared). */
-export function closeDayLines(r: DayReport, shopName: string, fmtTime: (t: number) => string, fmtDate: (t: number) => string): string[] {
+export function closeDayLines(r: DayReport, shopName: string, fmtTime: (tv: number) => string, fmtDate: (tv: number) => string, title?: string): string[] {
   const out: string[] = [];
-  out.push(shopName || 'Shop', `Day summary, ${fmtDate(r.dayStart)}`, '');
-  out.push(`Sales: ${r.count}`);
+  out.push(shopName || t('till.shop'), title ?? t('report.daySummary', { amount: fmtDate(r.dayStart) }), '');
+  out.push(t('report.sales', { count: r.count }));
   const f = fiatText(r.fiat);
-  if (f) out.push(`Total: ${f}`);
-  out.push(`Total in DOGE: ${formatDogeText(r.koinu)} DOGE`);
-  if (r.count) out.push(`Average sale: ${moneyText(r.average, r.main)}`);
+  if (f) out.push(t('report.total', { f }));
+  out.push(t('report.totalInDogeDoge', { amount: formatDogeText(r.koinu) }));
+  if (r.count) out.push(t('report.averageSale', { amount: moneyText(r.average, r.main) }));
   const tips = perCurrencyText(r.tips);
-  if (tips) out.push(`Tips: ${tips}`);
+  if (tips) out.push(t('report.tips', { tips }));
   const tax = perCurrencyText(r.tax);
-  if (tax) out.push(`Tax: ${tax}`);
-  if (r.markedByHand) out.push(`Marked paid by hand: ${r.markedByHand}`);
-  if (r.refunded) out.push(`Refunded (not in the totals): ${r.refunded}`);
-  if (r.cancelled) out.push(`Cancelled: ${r.cancelled}`);
-  if (r.expired) out.push(`Expired unpaid: ${r.expired}`);
-  if (r.waiting) out.push(`Still waiting: ${r.waiting}`);
-  if (r.first !== undefined && r.last !== undefined) out.push(`First sale ${fmtTime(r.first)}, last sale ${fmtTime(r.last)}`);
+  if (tax) out.push(t('report.tax', { tax }));
+  const disc = perCurrencyText(r.discounts);
+  if (disc) out.push(t('report.discounts', { disc }));
+  if (r.count) out.push(t('report.paidSeenOnThe', { v: r.count - r.markedByHand }));
+  if (r.markedByHand) out.push(t('report.markedPaidByHand', { markedByHand: r.markedByHand }));
+  if (r.refunded) out.push(t('report.refundedNotInThe', { refunded: r.refunded }));
+  if (r.cancelled) out.push(t('report.cancelled', { cancelled: r.cancelled }));
+  if (r.expired) out.push(t('report.expiredUnpaid', { expired: r.expired }));
+  if (r.waiting) out.push(t('report.stillWaiting', { waiting: r.waiting }));
+  if (r.first !== undefined && r.last !== undefined) out.push(t('report.firstSaleLastSale', { amount: fmtTime(r.first), amount2: fmtTime(r.last) }));
+  if (r.items.length) {
+    out.push('', t('report.byItem'));
+    for (const i of r.items) out.push(`${i.qty} × ${i.name}${i.amount > 0n ? ': ' + moneyText(i.amount, r.main) : ''}`);
+  }
+  if (r.staff.length) {
+    out.push('', t('report.byStaff'));
+    for (const p of r.staff) out.push(t('report.staffLine', { name: p.name, n: p.count, amount: moneyText(p.amount, r.main) }));
+  }
   return out;
 }
 

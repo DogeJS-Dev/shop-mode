@@ -19,3 +19,7 @@ export * from './history.js';
 export * from './receipt.js';
 export * from './pin.js';
 export * from './backup.js';
+export * from './catalogue.js';
+export * from './people.js';
+export * from './db.js';
+export * from './i18n.js';

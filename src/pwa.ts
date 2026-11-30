@@ -66,7 +66,7 @@ export class Installer {
 interface Sentinel {
   release(): Promise<void>;
   released?: boolean;
-  addEventListener?(t: 'release', f: () => void): void;
+  addEventListener?(tv: 'release', f: () => void): void;
 }
 
 /** Holds a screen wake lock while `want` is true; it is taken again when the page comes back into view. */
@@ -96,7 +96,7 @@ export class WakeLock {
     if (!this.supported || this.held || this.doc.visibilityState !== 'visible') return;
     try {
       this.requests += 1;
-      const s = (await (this.nav as Navigator & { wakeLock: { request(t: 'screen'): Promise<Sentinel> } }).wakeLock.request('screen')) as Sentinel;
+      const s = (await (this.nav as Navigator & { wakeLock: { request(tv: 'screen'): Promise<Sentinel> } }).wakeLock.request('screen')) as Sentinel;
       if (!this.want) {
         await s.release();
         return;
