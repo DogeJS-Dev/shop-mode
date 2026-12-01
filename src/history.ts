@@ -2,6 +2,8 @@
 import { moneyText } from './cart.js';
 import { formatDogeText, isFiat, type Currency, type FiatCurrency } from './money.js';
 import { counts, startOfDay, startOfNextDay, type Sale } from './sale.js';
+import { doneRefunds } from './refund.js';
+import type { RefundEntry } from './sale.js';
 import { t } from './i18n.js';
 
 export interface DayReport {
@@ -36,6 +38,15 @@ export interface DayReport {
   markedByHand: number;
   first?: number;
   last?: number;
+  /* 0.8 */
+  /** Refunds paid back from the shop's wallet in the period (by the day they were sent), by currency, and how many. */
+  refunds: Partial<Record<Currency, bigint>>;
+  refundCount: number;
+  /** Those refunds in `main` (0 when none), and the takings less them. */
+  refundMain: bigint;
+  net: bigint;
+  /** Options sold ("Oat milk"), most first: how many items had them, and what they added in `main`. */
+  options: { name: string; qty: number; amount: bigint }[];
 }
 
 function add<K extends string>(m: Partial<Record<K, bigint>>, k: K, v: bigint): void {
@@ -48,12 +59,23 @@ export function dayReport(sales: readonly Sale[], day: number): DayReport {
 }
 
 /** The report for sales with from <= createdAt < to (a day, a month). `byHour` is by hour of day. */
-export function rangeReport(sales: readonly Sale[], dayStart: number, dayEnd: number): DayReport {
+export function rangeReport(sales: readonly Sale[], dayStart: number, dayEnd: number, refundSales?: readonly Sale[]): DayReport {
   const inDay = sales.filter((s) => s.createdAt >= dayStart && s.createdAt < dayEnd);
   const good = inDay.filter(counts);
+  // 0.8: refunds sent in the period (by the day they were sent, also for sales of earlier days), each once.
+  const refundList: { s: Sale; e: RefundEntry }[] = [];
+  const seenIds = new Set<string>();
+  for (const s of [...sales, ...(refundSales ?? [])]) {
+    if (seenIds.has(s.id)) continue;
+    seenIds.add(s.id);
+    for (const e of doneRefunds(s)) {
+      const at = e.sentAt ?? e.at;
+      if (at >= dayStart && at < dayEnd) refundList.push({ s, e });
+    }
+  }
   const fiats = new Set<FiatCurrency>();
   let dogeOnly = false;
-  for (const s of good) {
+  for (const s of [...good, ...refundList.map((x) => x.s)]) {
     if (isFiat(s.currency) && s.fiatMinor !== undefined) fiats.add(s.currency);
     else dogeOnly = true;
   }
@@ -79,7 +101,13 @@ export function rangeReport(sales: readonly Sale[], dayStart: number, dayEnd: nu
     waiting: inDay.filter((s) => s.status === 'waiting').length,
     refunded: inDay.filter((s) => s.refund).length,
     markedByHand: good.filter((s) => s.status === 'marked').length,
+    refunds: {},
+    refundCount: 0,
+    refundMain: 0n,
+    net: 0n,
+    options: [],
   };
+  const byOpt = new Map<string, { name: string; qty: number; amount: bigint }>();
   const byItem = new Map<string, { name: string; qty: number; amount: bigint }>();
   const byStaff = new Map<string, { name: string; count: number; amount: bigint }>();
   for (const s of good) {
@@ -100,6 +128,12 @@ export function rangeReport(sales: readonly Sale[], dayStart: number, dayEnd: nu
       it.qty += l.qty;
       if (s.currency === main) it.amount += BigInt(l.unit) * BigInt(l.qty);
       byItem.set(k, it);
+      for (const o of l.opts ?? []) {
+        const e = byOpt.get(o.name) ?? { name: o.name, qty: 0, amount: 0n };
+        e.qty += l.qty;
+        if (s.currency === main) e.amount += BigInt(o.price) * BigInt(l.qty);
+        byOpt.set(o.name, e);
+      }
     }
     const a = amountIn(s);
     r.mainTotal += a;
@@ -111,7 +145,16 @@ export function rangeReport(sales: readonly Sale[], dayStart: number, dayEnd: nu
   }
   r.items = [...byItem.values()].sort((a, b) => b.qty - a.qty || (b.amount > a.amount ? 1 : b.amount < a.amount ? -1 : 0) || a.name.localeCompare(b.name));
   r.staff = [...byStaff.values()].sort((a, b) => (b.amount > a.amount ? 1 : b.amount < a.amount ? -1 : a.name.localeCompare(b.name)));
+  r.options = [...byOpt.values()].sort((a, b) => b.qty - a.qty || a.name.localeCompare(b.name));
   if (r.count) r.average = (r.mainTotal * 2n + BigInt(r.count)) / (2n * BigInt(r.count));
+  // Refunds are apart from the takings: the net is the takings less them.
+  for (const { s, e } of refundList) {
+    r.refundCount++;
+    add(r.refunds, s.currency, BigInt(e.amount));
+    if (main === 'DOGE') r.refundMain += BigInt(e.koinu);
+    else if (s.currency === main) r.refundMain += BigInt(e.amount);
+  }
+  r.net = r.mainTotal - r.refundMain;
   return r;
 }
 
@@ -163,13 +206,17 @@ export function categoryTotals(rows: readonly { name: string; qty: number; amoun
 }
 
 /** The "Close the day" summary as plain lines (printed and shared). `cats`: takings by category (0.7). */
-export function closeDayLines(r: DayReport, shopName: string, fmtTime: (tv: number) => string, fmtDate: (tv: number) => string, title?: string, cats: readonly { name: string; qty: number; amount: bigint }[] = []): string[] {
+export function closeDayLines(r: DayReport, shopName: string, fmtTime: (tv: number) => string, fmtDate: (tv: number) => string, title?: string, cats: readonly { name: string; qty: number; amount: bigint }[] = [], ranOut: readonly string[] = []): string[] {
   const out: string[] = [];
   out.push(shopName || t('till.shop'), title ?? t('report.daySummary', { amount: fmtDate(r.dayStart) }), '');
   out.push(t('report.sales', { count: r.count }));
   const f = fiatText(r.fiat);
   if (f) out.push(t('report.total', { f }));
   out.push(t('report.totalInDogeDoge', { amount: formatDogeText(r.koinu) }));
+  if (r.refundCount) {
+    out.push(t('report.refunds', { n: r.refundCount, amount: perCurrencyText(r.refunds) }));
+    out.push(t('report.net', { amount: moneyText(r.net, r.main) }));
+  }
   if (r.count) out.push(t('report.averageSale', { amount: moneyText(r.average, r.main) }));
   const tips = perCurrencyText(r.tips);
   if (tips) out.push(t('report.tips', { tips }));
@@ -192,6 +239,11 @@ export function closeDayLines(r: DayReport, shopName: string, fmtTime: (tv: numb
     out.push('', t('report.byItem'));
     for (const i of r.items) out.push(`${i.qty} × ${i.name}${i.amount > 0n ? ': ' + moneyText(i.amount, r.main) : ''}`);
   }
+  if (r.options.length) {
+    out.push('', t('report.byOption'));
+    for (const o of r.options) out.push(`${o.qty} × ${o.name}${o.amount > 0n ? ': ' + moneyText(o.amount, r.main) : ''}`);
+  }
+  if (ranOut.length) out.push('', t('report.ranOut', { names: ranOut.join(', ') }));
   if (r.staff.length) {
     out.push('', t('report.byStaff'));
     for (const p of r.staff) out.push(t('report.staffLine', { name: p.name, n: p.count, amount: moneyText(p.amount, r.main) }));

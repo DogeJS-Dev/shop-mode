@@ -80,7 +80,20 @@ export interface Config {
   leftHand: boolean;
   /** Vibrate when a payment arrives (phones that can). */
   buzz: boolean;
+  /* 0.8.0 (all off until the owner turns them on) */
+  /** Tables and tabs: park a sale under a name or table number and come back to it. */
+  tabs: boolean;
+  /** Stock counts on items (sold-out-today works without it). */
+  stock: boolean;
+  /** "Only {n} left" from this many down (stock counts on). */
+  stockLow: StockLow;
+  /** Sell items whose stock count is at 0 (it goes below 0). */
+  oversell: boolean;
 }
+
+/** Choices for the low-stock warning: 1, 3 (default), 5, 10. */
+export const STOCK_LOW = [1, 3, 5, 10] as const;
+export type StockLow = (typeof STOCK_LOW)[number];
 
 /** Choices for backup reminders: every day, 3 days, week (default), 2 weeks, never. */
 export const BACKUP_EVERY = [1, 3, 7, 14, 0] as const;
@@ -127,6 +140,10 @@ export const DEFAULT_CONFIG: Config = {
   taxNumber: '',
   leftHand: false,
   buzz: true,
+  tabs: false,
+  stock: false,
+  stockLow: 3,
+  oversell: false,
 };
 
 /**
@@ -217,6 +234,10 @@ export function sanitizeConfig(raw: unknown): Config {
   if (typeof r.taxNumber === 'string') c.taxNumber = r.taxNumber.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 40);
   if (typeof r.leftHand === 'boolean') c.leftHand = r.leftHand;
   if (typeof r.buzz === 'boolean') c.buzz = r.buzz;
+  if (typeof r.tabs === 'boolean') c.tabs = r.tabs;
+  if (typeof r.stock === 'boolean') c.stock = r.stock;
+  if (STOCK_LOW.includes(r.stockLow as StockLow)) c.stockLow = r.stockLow as StockLow;
+  if (typeof r.oversell === 'boolean') c.oversell = r.oversell;
   return c;
 }
 

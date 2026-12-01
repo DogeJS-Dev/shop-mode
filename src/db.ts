@@ -5,7 +5,8 @@
  *   kv        settings ("config"), the catalogue ("catalogue"), staff ("staff"), bookkeeping ("meta")
  *   sales     one record per sale, key = the sale's id; indexes: createdAt, status
  *   archive   one record per archived month ("2026-07"): its sales packed together, still searchable
- *   snapshots safety copies taken before a restore (the last 3)
+ *   snapshots safety copies taken before a restore or an upgrade (the last 3)
+ *   photos    0.8 (version 2): item photos, key = the item's id, value = a small image as a data URL
  *
  * IndexedDB has room for far more than localStorage (which is about 5 MB and was the 0.5 store), writes in
  * transactions (all or nothing) and reads a day or a month through an index without loading everything.
@@ -15,7 +16,8 @@
 import type { Sale } from './sale.js';
 
 export const DB_NAME = 'dogejs-shop';
-export const DB_VERSION = 1;
+/** 1 = Shop 0.6 and 0.7; 2 = 0.8 (adds the photos store; nothing else changes). */
+export const DB_VERSION = 2;
 
 export interface ArchiveMonth {
   /** "2026-07" */
@@ -59,6 +61,10 @@ export interface ShopDb {
   clearArchive(): Promise<void>;
   putSnapshot(s: Snapshot): Promise<void>;
   snapshots(): Promise<Snapshot[]>;
+  /** 0.8: item photos (data URLs), by item id. */
+  photos(): Promise<Record<string, string>>;
+  putPhoto(id: string, data: string): Promise<void>;
+  delPhoto(id: string): Promise<void>;
   close(): void;
 }
 
@@ -88,6 +94,7 @@ export function upgradeSchema(db: IDBDatabase, oldVersion: number, tx: IDBTransa
     db.createObjectStore('archive', { keyPath: 'month' });
     db.createObjectStore('snapshots', { keyPath: 'at' });
   }
+  if (oldVersion < 2) db.createObjectStore('photos');
   void tx;
 }
 
@@ -223,6 +230,23 @@ export class IdbDb implements ShopDb {
     const [s] = this.store('snapshots');
     return ((await req(s.getAll())) as Snapshot[]).sort((a, b) => b.at - a.at);
   }
+  async photos(): Promise<Record<string, string>> {
+    const [s] = this.store('photos');
+    const [keys, vals] = await Promise.all([req(s.getAllKeys()), req(s.getAll())]);
+    const out: Record<string, string> = {};
+    (keys as string[]).forEach((k, i) => (out[k] = vals[i] as string));
+    return out;
+  }
+  async putPhoto(id: string, data: string): Promise<void> {
+    const [s, tx] = this.store('photos', 'readwrite');
+    s.put(data, id);
+    await done(tx);
+  }
+  async delPhoto(id: string): Promise<void> {
+    const [s, tx] = this.store('photos', 'readwrite');
+    s.delete(id);
+    await done(tx);
+  }
   close(): void {
     this.db.close();
   }
@@ -312,6 +336,17 @@ export class MemoryDb implements ShopDb {
   }
   async snapshots(): Promise<Snapshot[]> {
     return this.snaps.slice();
+  }
+  pics = new Map<string, string>();
+  async photos(): Promise<Record<string, string>> {
+    return Object.fromEntries(this.pics);
+  }
+  async putPhoto(id: string, data: string): Promise<void> {
+    this.check();
+    this.pics.set(id, data);
+  }
+  async delPhoto(id: string): Promise<void> {
+    this.pics.delete(id);
   }
   close(): void {
     /* nothing */

@@ -321,7 +321,7 @@ describe('0.4 till: items are obvious', () => {
     t.app.destroy();
   });
 
-  it('Edit items: tap a tile to rename, re-price, recolour; reorder with the arrows; delete takes two taps', () => {
+  it('Edit items: tap a tile to rename, re-price, recolour; reorder with the grip\'s arrow keys; delete takes two taps', () => {
     const t = till({}, { items });
     t.click('#sh-tab-items');
     t.click('#sh-items-edit');
@@ -334,7 +334,8 @@ describe('0.4 till: items are obvious', () => {
     t.click('#sh-itemsheet [data-colour="purple"]');
     t.click('#sh-it-save');
     expect(t.app.items[1]).toEqual(expect.objectContaining({ name: 'Almond croissant', price: '400', colour: 'purple' }));
-    t.click('[data-move="b:-1"]');
+    // 0.8: the arrows under each tile became one grip (drag, or the arrow keys)
+    t.$('[data-grip="b"]').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }));
     expect(t.app.items.map((i) => i.id)).toEqual(['b', 'a']);
     t.click('[data-item="a"]');
     t.click('#sh-it-delete');

@@ -166,7 +166,10 @@ export function dataSection(app: ShopApp, set: (p: { backupEvery: BackupEvery })
   const snapHost = el('div', { id: 'sh-s-snaps' });
   if (app.deps.store.db && app.deps.store.mode === 'idb') {
     void app.deps.store.db.snapshots().then((ss) => {
-      const s = ss[0];
+      // 0.8: the copy kept before the data upgrade is offered quietly, with its own words.
+      const s = ss.find((x) => x.reason !== 'upgrade');
+      const up = ss.find((x) => x.reason === 'upgrade');
+      if (!s && up) snapHost.append(el('div', { class: 'u-set' }, el('div', {}, el('b', {}, t('data.upgradeCopy')), el('small', {}, t('data.upgradeHelp', { when: fmtDateTime(up.at) }))), el('button', { type: 'button', class: 'u-btn alt sm', id: 'sh-s-upcopy', onclick: () => openRestore(app, up.text, document.getElementById('sh-s-upcopy'), true) }, t('data.upgradeGo'))));
       if (!s) return;
       snapHost.append(el('div', { class: 'u-set' }, el('div', {}, el('b', {}, t('data.undoRestore')), el('small', {}, t('data.undoHelp', { when: fmtDateTime(s.at) }))), el('button', { type: 'button', class: 'u-btn alt sm', id: 'sh-s-undo', onclick: () => openRestore(app, s.text, document.getElementById('sh-s-undo'), true) }, t('data.undoGo'))));
     });
@@ -280,6 +283,7 @@ export function restoreBlock(app: ShopApp): HTMLElement {
     app.cfg = { ...r.config, pin: null };
     app.saveConfig();
     app.saveCategories(r.categories);
+    app.saveGroups(r.groups);
     app.saveItems(r.items);
     app.cart = emptyCart(app.unit());
     app.view = 'till';

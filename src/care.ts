@@ -7,6 +7,7 @@
 import type { ShopApp } from './app.js';
 import { el } from './dom.js';
 import { t, fmtAgo, fmtNum } from './i18n.js';
+import { sanitizeGroups, type OptionGroup } from './options.js';
 import { backupDue, backupFileName, makeBackup, parseBackup, type ShopData } from './backup.js';
 import { isSale } from './store.js';
 import type { ArchiveMonth, ShopDb } from './db.js';
@@ -16,7 +17,7 @@ import { sanitizeConfig, type Config } from './config.js';
 import { sanitizeItems, type QuickItem } from './cart.js';
 import { sanitizeCategories, type Category } from './catalogue.js';
 
-export const APP_VERSION = '0.7.0';
+export const APP_VERSION = '0.8.0';
 /** Months older than this many are offered for the archive. */
 export const ARCHIVE_AFTER_MONTHS = 3;
 /** Transfer codes start with this (the version of the code's format). */
@@ -180,7 +181,10 @@ export class DataCare {
   async backupText(): Promise<{ text: string; sales: number }> {
     const sales = await this.allSales();
     const logo = this.app.deps.store.loadLogo();
-    const data: ShopData = { config: this.app.cfg, items: this.app.items, categories: this.app.categories, sales, ...(logo ? { logo } : {}) };
+    const st = this.app.deps.store;
+    const photos = Object.fromEntries(st.loadPhotos());
+    const tabs = st.loadTabs();
+    const data: ShopData = { config: this.app.cfg, items: this.app.items, categories: this.app.categories, sales, ...(logo ? { logo } : {}), ...(this.app.groups.length ? { groups: this.app.groups } : {}), ...(tabs.length ? { tabs } : {}), ...(Object.keys(photos).length ? { photos } : {}) };
     return { text: makeBackup(data, this.app.now(), APP_VERSION), sales: sales.length };
   }
 
@@ -306,7 +310,15 @@ export class DataCare {
     this.app.saveConfig();
     this.app.saveItems(d.items);
     this.app.saveCategories(d.categories ?? []);
+    this.app.saveGroups(d.groups ?? []);
     if (d.logo) this.app.deps.store.saveLogo(d.logo);
+    // 0.8: photos come back with their items; open tabs of both are kept (Replace: the backup's).
+    for (const [id, data] of Object.entries(d.photos ?? {})) st.savePhoto(id, data);
+    if (replace) st.saveTabs(d.tabs ?? []);
+    else if (d.tabs?.length) {
+      const mine = st.loadTabs();
+      st.saveTabs([...mine, ...d.tabs.filter((x) => !mine.some((y) => y.id === x.id))]);
+    }
     await this.reload(replace || !this.db ? sales : undefined);
     return { ok: true, sales: d.sales.length, items: d.items.length };
   }
@@ -320,6 +332,9 @@ export class DataCare {
     this.app.sales = st.loadSales();
     this.app.items = st.loadItems();
     this.app.categories = st.loadCategories();
+    this.app.groups = st.loadGroups();
+    this.app.photos = st.loadPhotos();
+    this.app.tabs = st.loadTabs();
     this.app.dayCache.clear();
     this.app.resetSource();
     this.app.applyTheme();
@@ -330,10 +345,10 @@ export class DataCare {
 
   async transferCode(): Promise<string> {
     const { pin: _pin, ...config } = this.app.cfg;
-    const json = JSON.stringify({ v: 1, config: { ...config, staff: { ...config.staff, roles: false, people: config.staff.people.map((p) => ({ ...p, pin: null })) } }, categories: this.app.categories, items: this.app.items });
+    const json = JSON.stringify({ v: 1, config: { ...config, staff: { ...config.staff, roles: false, people: config.staff.people.map((p) => ({ ...p, pin: null })) } }, categories: this.app.categories, items: this.app.items, ...(this.app.groups.length ? { groups: this.app.groups } : {}) });
     return TRANSFER_PREFIX + (await packText(json));
   }
-  static async readTransferCode(code: string): Promise<{ config: Config; items: QuickItem[]; categories: Category[] } | null> {
+  static async readTransferCode(code: string): Promise<{ config: Config; items: QuickItem[]; categories: Category[]; groups: OptionGroup[] } | null> {
     const c = code.replace(/\s+/g, '');
     if (!c.startsWith(TRANSFER_PREFIX) || c.length > TRANSFER_MAX * 2) return null;
     try {
@@ -341,7 +356,8 @@ export class DataCare {
       if (o.v !== 1) return null;
       const config = sanitizeConfig({ ...(o.config as object), pin: null });
       if (!config.address) return null;
-      return { config, items: sanitizeItems(o.items), categories: sanitizeCategories(o.categories) };
+      // Photos stay on the device they were taken on (a transfer code is text, kept short).
+      return { config, items: sanitizeItems(o.items).map((i) => (i.photo ? (({ photo: _p, ...r }) => r)(i) : i)), categories: sanitizeCategories(o.categories), groups: sanitizeGroups(o.groups) };
     } catch {
       return null;
     }

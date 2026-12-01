@@ -13,12 +13,15 @@
  *   ask_price   yes/no: the till asks for the price each time
  *   favourite   yes/no: on the Favourites tab
  *   hidden      yes/no: kept, not shown on the till
+ *   options     0.8: option groups by name, such as Milk|Extras (groups the catalogue does not have are skipped)
+ *   stock       0.8: a stock count (empty = not counted)
  * On import a row updates the item with the same code (or, without a code, the same name); otherwise it is added.
  */
 import { cleanName, ITEM_COLOURS, MAX_ITEMS, newKey, parsePrice, type ItemColour, type QuickItem, type Variant } from './cart.js';
 import { formatScaled, type Currency } from './money.js';
 import { decimalsOf } from './cart.js';
 import { t } from './i18n.js';
+import type { OptionGroup } from './options.js';
 
 export const MAX_CATEGORIES = 40;
 
@@ -33,6 +36,8 @@ export interface Category {
 export interface Catalogue {
   categories: Category[];
   items: QuickItem[];
+  /** 0.8: option groups shared by items. */
+  groups?: OptionGroup[];
 }
 
 export function sanitizeCategories(raw: unknown): Category[] {
@@ -122,6 +127,33 @@ export function moveItem(list: readonly QuickItem[], id: string, d: -1 | 1, peer
   return out;
 }
 
+/**
+ * 0.8 (drag to reorder): moves an item so it lands at position `to` among `peers` (the items shown together: a
+ * tab, a category, a search), keeping every other item where it was in the full list.
+ */
+export function reorderItem(list: readonly QuickItem[], id: string, to: number, peers?: readonly QuickItem[]): QuickItem[] {
+  const order = (peers ?? list).map((i) => i.id);
+  const from = order.indexOf(id);
+  if (from < 0) return list.slice();
+  const target = Math.max(0, Math.min(order.length - 1, to));
+  if (target === from) return list.slice();
+  const moved = reorderList(order, from, target);
+  // The peers keep the slots they had in the full list; only their order among themselves changes.
+  const slots = list.map((x, i) => (order.includes(x.id) ? i : -1)).filter((i) => i >= 0);
+  const byId = new Map(list.map((x) => [x.id, x]));
+  const out = list.slice();
+  slots.forEach((slot, k) => (out[slot] = byId.get(moved[k] as string) as QuickItem));
+  return out;
+}
+/** A list with the entry at `from` moved to `to`. */
+export function reorderList<T>(list: readonly T[], from: number, to: number): T[] {
+  const out = list.slice();
+  if (from < 0 || from >= out.length) return out;
+  const [x] = out.splice(from, 1);
+  out.splice(Math.max(0, Math.min(out.length, to)), 0, x as T);
+  return out;
+}
+
 /** A copy of an item, named "… (copy)", placed right after it. */
 export function duplicateItem(list: readonly QuickItem[], id: string): QuickItem[] {
   const i = list.findIndex((x) => x.id === id);
@@ -161,7 +193,7 @@ export function parsePercentChange(text: string): number | null {
 
 /* ---------------- CSV ---------------- */
 
-export const CSV_COLUMNS = ['name', 'price', 'category', 'colour', 'code', 'variants', 'ask_price', 'favourite', 'hidden'] as const;
+export const CSV_COLUMNS = ['name', 'price', 'category', 'colour', 'code', 'variants', 'ask_price', 'favourite', 'hidden', 'options', 'stock'] as const;
 
 function csvCell(v: string): string {
   // Cells that a spreadsheet would run as a formula start with a quote mark (CSV injection).
@@ -171,6 +203,7 @@ function csvCell(v: string): string {
 
 export function catalogueToCsv(c: Catalogue): string {
   const cat = new Map(c.categories.map((x) => [x.id, x.name]));
+  const grp = new Map((c.groups ?? []).map((x) => [x.id, x.name]));
   const price = (p: string, cur: Currency) => formatScaled(BigInt(p), decimalsOf(cur), 2);
   const rows = [CSV_COLUMNS.join(',')];
   for (const i of c.items) {
@@ -184,6 +217,8 @@ export function catalogueToCsv(c: Catalogue): string {
       i.askPrice ? 'yes' : 'no',
       i.favourite ? 'yes' : 'no',
       i.hidden ? 'yes' : 'no',
+      (i.groups ?? []).map((g) => grp.get(g)).filter(Boolean).join('|'),
+      i.stock === undefined ? '' : String(i.stock),
     ].map(csvCell).join(','));
   }
   return rows.join('\r\n') + '\r\n';
@@ -250,7 +285,8 @@ export function importCsv(text: string, current: Catalogue, currency: Currency, 
   if (col('name') < 0) return { error: t('cat.csvNoName') };
   const categories: Category[] = replace ? [] : current.categories.map((c) => ({ ...c }));
   let items: QuickItem[] = replace ? [] : current.items.map((i) => ({ ...i }));
-  const plan: ImportPlan = { result: { categories, items }, added: 0, updated: 0, newCategories: 0, skipped: [] };
+  const groups = current.groups ?? [];
+  const plan: ImportPlan = { result: { categories, items, groups }, added: 0, updated: 0, newCategories: 0, skipped: [] };
   const catByName = (name: string): string | undefined => {
     const n = cleanName(name, 24);
     if (!n) return undefined;
@@ -303,6 +339,9 @@ export function importCsv(text: string, current: Catalogue, currency: Currency, 
     const code = cleanName(get('code'), 24);
     const catName = get('category');
     const category = catName ? catByName(catName) : undefined;
+    const gids = get('options').split('|').map((x) => x.trim().toLowerCase()).filter(Boolean).map((n) => groups.find((g) => g.name.toLowerCase() === n)?.id).filter((x): x is string => !!x);
+    const stockText = get('stock');
+    const stock = /^-?\d{1,5}$/.test(stockText) ? Number(stockText) : undefined;
     const fields: QuickItem = {
       id: newKey('i'),
       name,
@@ -315,10 +354,19 @@ export function importCsv(text: string, current: Catalogue, currency: Currency, 
       ...(ask ? { askPrice: true } : {}),
       ...(yes(get('favourite')) || yes(get('favorite')) ? { favourite: true } : {}),
       ...(yes(get('hidden')) ? { hidden: true } : {}),
+      ...(gids.length ? { groups: [...new Set(gids)] } : {}),
+      ...(stock !== undefined ? { stock } : {}),
     };
     const at = items.findIndex((i) => (code ? i.code?.toLowerCase() === code.toLowerCase() : !i.code && i.name.toLowerCase() === name.toLowerCase()));
     if (at >= 0) {
-      fields.id = (items[at] as QuickItem).id;
+      const old = items[at] as QuickItem;
+      fields.id = old.id;
+      // What a CSV cannot say stays as it was (a photo, sold out today); columns the file lacks keep their value.
+      if (old.photo) fields.photo = true;
+      if (old.soldOut) fields.soldOut = old.soldOut;
+      if (old.outAt) fields.outAt = old.outAt;
+      if (col('options') < 0 && old.groups) fields.groups = old.groups;
+      if (col('stock') < 0 && old.stock !== undefined) fields.stock = old.stock;
       items[at] = fields;
       plan.updated++;
     } else {
@@ -331,6 +379,6 @@ export function importCsv(text: string, current: Catalogue, currency: Currency, 
     }
   }
   items = items.slice(0, MAX_ITEMS);
-  plan.result = { categories, items };
+  plan.result = { categories, items, groups };
   return plan;
 }

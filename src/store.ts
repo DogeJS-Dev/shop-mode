@@ -3,13 +3,16 @@ export type { StorageLike };
 /** The browser's localStorage, or null when it is blocked. */
 export const browserStorage = (): StorageLike | null => probeStorage('dogejs.shop.probe');
 import { sanitizeConfig, DEFAULT_CONFIG, type Config } from './config.js';
-import { sanitizeItems, type QuickItem } from './cart.js';
+import { isOpts, sanitizeItems, type QuickItem } from './cart.js';
 import type { RateQuote } from './rate.js';
 import type { Sale } from './sale.js';
 import { isCurrency } from './money.js';
 import { sanitizeCategories, type Category } from './catalogue.js';
 import { isQuotaError, type ShopDb } from './db.js';
 import { startOfDay } from './sale.js';
+import { sanitizeGroups, type OptionGroup } from './options.js';
+import { sanitizeTabs, type OpenTab } from './tabs.js';
+import { makeBackup } from './backup.js';
 
 /**
  * Storage keys. These are the same as in Shop 0.1 and 0.2 (the till moved from /shop/ to /shop/app/ on the
@@ -28,7 +31,20 @@ export const KEYS = {
   categories: 'dogejs.shop.categories',
   /** 0.7: the shop's logo (a small PNG/JPEG data URL), kept on this device only. */
   logo: 'dogejs.shop.logo',
+  /** 0.8 without a database: option groups and open tabs. */
+  groups: 'dogejs.shop.groups',
+  tabs: 'dogejs.shop.tabs',
 } as const;
+
+/** 0.8: the data schema the database is at (meta.schema): 1 = 0.6/0.7, 2 = 0.8. */
+export const DATA_SCHEMA = 2;
+/** Largest item photo kept (characters of its data URL, about 36 KB of image), and how many photos. */
+export const MAX_PHOTO = 48_000;
+export const MAX_PHOTOS = 400;
+/** An item photo: a JPEG, PNG or WebP data URL of a sensible size. */
+export function isPhoto(v: unknown): v is string {
+  return typeof v === 'string' && v.length <= MAX_PHOTO && /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/]+=*$/.test(v);
+}
 
 /** Largest logo kept (characters of its data URL, about 90 KB of image). */
 export const MAX_LOGO = 120_000;
@@ -42,7 +58,7 @@ export interface Session {
   activeId: string | null;
   entry: string;
   note: string;
-  cart: { currency: string; lines: { key: string; itemId?: string; name: string; unit: string; qty: number }[] };
+  cart: { currency: string; lines: { key: string; itemId?: string; ref?: string; opts?: unknown; name: string; unit: string; qty: number }[] };
   pending: { currency: string; lines: { name: string; qty: number; unit: string }[]; subtotal: string; note: string; discount?: { kind: string; value: string } } | null;
   /** 0.5: the discount on the sale being built. */
   discount?: { kind: string; value: string };
@@ -74,6 +90,7 @@ export const MAX_SALES = 2000;
 export const WINDOW_DAYS = 7;
 
 const DIGITS = /^\d{1,20}$/;
+
 const optDigits = (v: unknown) => v === undefined || (typeof v === 'string' && DIGITS.test(v));
 
 /** True for a stored sale from any version (0.1 to 0.3). Extra 0.3 fields are checked when present. */
@@ -105,6 +122,18 @@ export function isSale(v: unknown): v is Sale {
     for (const l of s.lines as unknown[]) {
       const o = l as Record<string, unknown> | null;
       if (!o || typeof o.name !== 'string' || typeof o.qty !== 'number' || !Number.isInteger(o.qty) || o.qty < 1 || typeof o.unit !== 'string' || !DIGITS.test(o.unit)) return false;
+      if (o.ref !== undefined && (typeof o.ref !== 'string' || o.ref.length > 90)) return false;
+      if (o.opts !== undefined && !isOpts(o.opts)) return false;
+    }
+  }
+  if (s.tab !== undefined && (typeof s.tab !== 'string' || s.tab.length > 40)) return false;
+  if (s.refunds !== undefined) {
+    if (!Array.isArray(s.refunds) || s.refunds.length > 20) return false;
+    for (const r of s.refunds as unknown[]) {
+      const o = r as Record<string, unknown> | null;
+      if (!o || typeof o.id !== 'string' || o.id.length > 40 || typeof o.at !== 'number' || typeof o.amount !== 'string' || !DIGITS.test(o.amount) || typeof o.koinu !== 'string' || !DIGITS.test(o.koinu) || typeof o.to !== 'string' || o.to.length > 120) return false;
+      if (!['open', 'sent', 'seen', 'dropped'].includes(o.state as string)) return false;
+      if ((o.txid !== undefined && (typeof o.txid !== 'string' || !/^[0-9a-f]{64}$/.test(o.txid))) || (o.by !== undefined && typeof o.by !== 'string') || (o.note !== undefined && typeof o.note !== 'string') || (o.sentAt !== undefined && typeof o.sentAt !== 'number')) return false;
     }
   }
   if (s.txids !== undefined && (!Array.isArray(s.txids) || !s.txids.every((tv) => typeof tv === 'string'))) return false;
@@ -148,6 +177,8 @@ export interface UiFlags {
   fullItems?: boolean;
   /** 0.7: Settings shows its Advanced part open. */
   advanced?: boolean;
+  /** 0.8: the tab the sale on the till came from (it is updated when parked again, removed when charged). */
+  cartTab?: string;
 }
 
 /** Bookkeeping kept in the database. */
@@ -161,6 +192,8 @@ export interface Meta {
   legacyLen?: number;
   /** The old localStorage copy was removed (after a backup and 30 days). */
   legacyRemovedAt?: number;
+  /** 0.8: when the data was brought to schema 2 (a safety copy was kept first). */
+  upgradedAt?: number;
 }
 
 export type StoreMode = 'idb' | 'local' | 'memory';
@@ -183,12 +216,14 @@ export class Store {
   damaged = 0;
   /** Why the database is not used, when it is not ('' = it is, or never tried). */
   dbProblem = '';
+  /** 0.8: why the data could not be brought to the new schema this time ('' = it was, or it already is). */
+  upgradeProblem = '';
   /** Called after a background write fails (the till shows a notice). */
   onProblem: (() => void) | null = null;
   readonly mode: StoreMode;
   private mem = new Map<string, string>();
   private chain: Promise<void> = Promise.resolve();
-  private cache: { config: Config; categories: Category[]; items: QuickItem[]; sales: Sale[]; count: number; meta: Meta | null } | null = null;
+  private cache: { config: Config; categories: Category[]; items: QuickItem[]; groups: OptionGroup[]; tabs: OpenTab[]; photos: Map<string, string>; sales: Sale[]; count: number; meta: Meta | null } | null = null;
 
   constructor(private readonly storage: StorageLike | null, readonly db: ShopDb | null = null) {
     if (!storage) this.ok = false;
@@ -204,7 +239,13 @@ export class Store {
     if (!db) return new Store(storage);
     const st = new Store(storage, db);
     try {
-      const meta = await migrateLegacy(storage, db, now);
+      let meta = await migrateLegacy(storage, db, now);
+      try {
+        meta = await upgradeData(db, meta, now);
+      } catch (e) {
+        // The data stays at its old schema and is used as it is (every 0.8 field is optional); tried again next time.
+        st.upgradeProblem = e instanceof Error ? e.message : String(e);
+      }
       await st.load(meta, now);
       st.cleanupLegacy(now);
       return st;
@@ -223,7 +264,7 @@ export class Store {
   private async load(meta: Meta, now: number): Promise<void> {
     const db = this.db as ShopDb;
     const rawCfg = await db.get('config');
-    const cat = (await db.get<{ categories?: unknown; items?: unknown }>('catalogue')) ?? {};
+    const cat = (await db.get<{ categories?: unknown; items?: unknown; groups?: unknown }>('catalogue')) ?? {};
     const from = windowStart(now);
     const recent = await db.salesBetween(from, Number.MAX_SAFE_INTEGER);
     const open = await db.openSales();
@@ -252,10 +293,19 @@ export class Store {
     // Sales but no shop address: the settings record is damaged.
     if (count > 0 && !config.address) bad++;
     this.damaged = bad;
+    let photos = new Map<string, string>();
+    try {
+      photos = new Map(Object.entries(await db.photos()).filter(([, v]) => isPhoto(v)));
+    } catch {
+      /* a database from before 0.8 that did not upgrade: no photos */
+    }
     this.cache = {
       config,
       categories: sanitizeCategories(cat.categories),
       items,
+      groups: sanitizeGroups(cat.groups),
+      tabs: sanitizeTabs(await db.get('tabs')),
+      photos,
       sales: [...byId.values()].sort((a, b) => a.createdAt - b.createdAt),
       count,
       meta,
@@ -404,8 +454,56 @@ export class Store {
   private saveCatalogue(): void {
     const c = this.cache;
     if (!c) return;
-    const value = { categories: c.categories, items: c.items };
+    const value = { categories: c.categories, items: c.items, groups: c.groups };
     this.enqueue((db) => db.set('catalogue', value));
+  }
+  /** 0.8: option groups shared by items. */
+  loadGroups(): OptionGroup[] {
+    if (this.cache) return this.cache.groups.slice();
+    return sanitizeGroups(this.parse(KEYS.groups));
+  }
+  saveGroups(g: readonly OptionGroup[]): boolean {
+    if (this.cache) {
+      this.cache.groups = g.slice();
+      this.saveCatalogue();
+      return this.ok;
+    }
+    return this.write(KEYS.groups, JSON.stringify(g));
+  }
+  /** 0.8: open tabs (parked sales). */
+  loadTabs(): OpenTab[] {
+    if (this.cache) return this.cache.tabs.slice();
+    return sanitizeTabs(this.parse(KEYS.tabs));
+  }
+  saveTabs(list: readonly OpenTab[]): boolean {
+    if (this.cache) {
+      this.cache.tabs = list.slice();
+      const value = list.slice();
+      this.enqueue((db) => db.set('tabs', value));
+      return this.ok;
+    }
+    return this.write(KEYS.tabs, JSON.stringify(list));
+  }
+  /** 0.8: item photos are kept only with the database (they are too large for localStorage). */
+  photosOk(): boolean {
+    return !!this.cache;
+  }
+  loadPhotos(): Map<string, string> {
+    return new Map(this.cache?.photos ?? []);
+  }
+  /** Keeps (or with '' removes) an item's photo. False when it is not a photo or there is no room for more. */
+  savePhoto(id: string, data: string): boolean {
+    const c = this.cache;
+    if (!c) return false;
+    if (!data) {
+      c.photos.delete(id);
+      this.enqueue((db) => db.delPhoto(id));
+      return true;
+    }
+    if (!isPhoto(data) || (!c.photos.has(id) && c.photos.size >= MAX_PHOTOS)) return false;
+    c.photos.set(id, data);
+    this.enqueue((db) => db.putPhoto(id, data));
+    return true;
   }
   loadUi(): UiFlags {
     const v = this.parse(KEYS.ui) as Record<string, unknown> | null;
@@ -424,6 +522,7 @@ export class Store {
       if (typeof v.moveLater === 'number') f.moveLater = v.moveLater;
       if (typeof v.fullItems === 'boolean') f.fullItems = v.fullItems;
       if (typeof v.advanced === 'boolean') f.advanced = v.advanced;
+      if (typeof v.cartTab === 'string' && v.cartTab.length <= 40) f.cartTab = v.cartTab;
     }
     return f;
   }
@@ -522,6 +621,34 @@ export class Store {
   }
 }
 
+/**
+ * 0.8: brings the database's data to schema 2. The new fields (options, stock, sold out, tabs, refunds, photos)
+ * are all optional, so no record has to be rewritten; but before the schema number moves on, a full safety
+ * copy of everything (settings, catalogue, every sale and the archive, as a backup file) is kept in the
+ * snapshots store, so the step can always be undone from Settings > Your data. Nothing is ever dropped.
+ */
+export async function upgradeData(db: ShopDb, meta: Meta, now: number): Promise<Meta> {
+  if (meta.schema >= DATA_SCHEMA) return meta;
+  const config = sanitizeConfig((await db.get('config')) ?? DEFAULT_CONFIG);
+  const cat = (await db.get<{ categories?: unknown; items?: unknown; groups?: unknown }>('catalogue')) ?? {};
+  const sales: Sale[] = [];
+  await db.eachSale((s) => void sales.push(s));
+  for (const m of await db.archiveMonths()) sales.push(...((await db.getArchive(m))?.sales ?? []));
+  const count = (await db.countSales()) + 0;
+  if (config.address || sales.length) {
+    const text = makeBackup({ config, items: sanitizeItems(cat.items), categories: sanitizeCategories(cat.categories), sales: sales.filter(isSale) }, now, 'schema-' + meta.schema);
+    await db.putSnapshot({ at: now, text, reason: 'upgrade' });
+    // Read it back before going on: no copy, no upgrade (the till then keeps working at the old schema).
+    const back = (await db.snapshots()).find((x) => x.at === now);
+    if (!back || back.text !== text) throw new MigrationError('the safety copy did not read back the same');
+  }
+  if (!Array.isArray(cat.groups) && cat.items !== undefined) await db.set('catalogue', { ...cat, groups: [] });
+  if ((await db.countSales()) !== count) throw new MigrationError('sales changed during the upgrade');
+  const next: Meta = { ...meta, schema: DATA_SCHEMA, upgradedAt: now };
+  await db.set('meta', next);
+  return next;
+}
+
 /** Start of the first day kept in memory. */
 export function windowStart(now: number): number {
   const d = new Date(startOfDay(now));
@@ -573,7 +700,8 @@ export async function migrateLegacy(storage: StorageLike | null, db: ShopDb, now
   const rawSales = parse(salesText);
   const sales = Array.isArray(rawSales) ? rawSales.filter(isSale) : [];
   const has = cfgText !== null || itemsText !== null || sales.length > 0;
-  const next: Meta = { schema: 1, createdAt: now };
+  // A new database (0.8) starts at the current schema; one moved from 0.5 too (its data is written now, in the new form).
+  const next: Meta = { schema: DATA_SCHEMA, createdAt: now };
   if (has) {
     const config = sanitizeConfig(parse(cfgText) ?? DEFAULT_CONFIG);
     const items = sanitizeItems(parse(itemsText));

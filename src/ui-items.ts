@@ -9,6 +9,8 @@ import { CURRENCY_SYMBOL, formatScaled, isFiat } from './money.js';
 import { cleanName, decimalsOf, ITEM_COLOURS, MAX_ITEMS, moneyText, newKey, parsePrice, type ItemColour, type QuickItem, type Variant } from './cart.js';
 import { duplicateItem, type Category } from './catalogue.js';
 import { t } from './i18n.js';
+import { canAdd, countOf, setSoldOut, soldOutToday } from './stock.js';
+import { photoFrom } from './photos.js';
 
 export const COLOUR_NAME: Record<ItemColour, string> = { '': t('items.plain'), yellow: t('items.yellow'), green: t('items.green'), blue: t('items.blue'), red: t('items.red'), purple: t('items.purple'), grey: t('items.grey') };
 
@@ -31,6 +33,17 @@ export function longPress(node: HTMLElement, fn: () => void, ms = 550): void {
     timer = window.setTimeout(() => {
       timer = 0;
       fired = true;
+      // 0.8: the finger lifts over the sheet that just opened: the click it makes must not close it.
+      const block = (ev: Event) => {
+        if (!ev.isTrusted) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+      };
+      document.addEventListener('click', block, true);
+      const release = () => window.setTimeout(() => document.removeEventListener('click', block, true), 200);
+      window.addEventListener('pointerup', release, { once: true });
+      window.addEventListener('pointercancel', release, { once: true });
+      window.setTimeout(() => document.removeEventListener('click', block, true), 4000);
       fn();
     }, ms);
   });
@@ -53,6 +66,15 @@ export function longPress(node: HTMLElement, fn: () => void, ms = 550): void {
     e.preventDefault();
     e.stopImmediatePropagation();
   }, true);
+}
+
+/** A typed stock count: a whole number (null when left empty, false when it is not a count). */
+export function readCount(text: string): number | null | false {
+  const v = text.trim();
+  if (!v) return null;
+  if (!/^-?\d{1,5}$/.test(v)) return false;
+  const n = Number(v);
+  return n >= -9999 && n <= 99999 ? n : false;
 }
 
 /** The colour swatches: a radio group of large buttons. */
@@ -106,7 +128,9 @@ export function openItemSheet(app: ShopApp, item: QuickItem | null, opener: Elem
   const drawPreview = () => {
     clear(preview);
     const v = parsePrice(price.value, cur);
-    preview.className = 'sh-it-preview sh-item' + (colour ? ' c-' + colour : '');
+    const pic = photo;
+    preview.className = 'sh-it-preview sh-item' + (colour ? ' c-' + colour : '') + (pic ? ' has-photo' : '');
+    if (pic) preview.append(el('img', { class: 'sh-item-img', src: pic, alt: '' }));
     preview.append(el('span', { class: 'sh-item-n' }, cleanName(name.value) || t('items.itemName')), el('span', { class: 'sh-item-p' }, v !== null ? moneyText(v, cur) : isFiat(cur) ? CURRENCY_SYMBOL[cur] + '0.00' : '0 DOGE'));
   };
   name.addEventListener('input', drawPreview);
@@ -140,7 +164,8 @@ export function openItemSheet(app: ShopApp, item: QuickItem | null, opener: Elem
   const [favIn, favRow] = flag('sh-it-fav', t('cat.favourite'), t('cat.favouriteHelp'), !!item?.favourite);
   const [askIn, askRow] = flag('sh-it-ask', t('cat.askPriceLabel'), t('cat.askPriceHelp'), !!item?.askPrice);
   const [hidIn, hidRow] = flag('sh-it-hidden', t('cat.hideOnTill'), t('cat.hideOnTillHelp'), !!item?.hidden);
-  let variants: { id: string; name: string; price: string }[] = (item?.variants ?? []).map((v) => ({ ...v, price: formatScaled(BigInt(v.price), decimalsOf(item?.currency ?? cur), 2) }));
+  let variants: { id: string; name: string; price: string; stock: string }[] = (item?.variants ?? []).map((v) => ({ id: v.id, name: v.name, price: formatScaled(BigInt(v.price), decimalsOf(item?.currency ?? cur), 2), stock: v.stock === undefined ? '' : String(v.stock) }));
+  const stockOn = app.cfg.stock;
   const vList = el('div', { class: 'sh-variants', id: 'sh-it-variants' });
   const drawVariants = () => {
     clear(vList);
@@ -151,14 +176,64 @@ export function openItemSheet(app: ShopApp, item: QuickItem | null, opener: Elem
       const vp = el('input', { type: 'text', class: 'sh-vprice', inputmode: 'decimal', autocomplete: 'off', placeholder: isFiat(cur) ? '3.50' : '25', 'aria-label': t('cat.sizePriceN', { n: i + 1 }) });
       vp.value = v.price;
       vp.addEventListener('input', () => (v.price = vp.value));
-      vList.append(el('div', { class: 'sh-vrow' }, vn, vp, el('button', { type: 'button', class: 'sh-iconbtn sh-vdel', 'aria-label': t('cat.removeSize', { name: v.name || String(i + 1) }), onclick: () => { variants = variants.filter((x) => x !== v); drawVariants(); } }, '✕')));
+      const vs = stockOn ? el('input', { type: 'text', class: 'sh-vstock', inputmode: 'numeric', autocomplete: 'off', placeholder: t('stock.countPh'), 'aria-label': t('stock.sizeCountN', { n: i + 1 }) }) : null;
+      if (vs) {
+        vs.value = v.stock;
+        vs.addEventListener('input', () => (v.stock = vs.value));
+      }
+      vList.append(el('div', { class: 'sh-vrow' + (vs ? ' has-stock' : '') }, vn, vp, vs, el('button', { type: 'button', class: 'sh-iconbtn sh-vdel', 'aria-label': t('cat.removeSize', { name: v.name || String(i + 1) }), onclick: () => { variants = variants.filter((x) => x !== v); drawVariants(); } }, '✕')));
     });
-    vList.append(el('button', { type: 'button', class: 'u-btn alt sm', id: 'sh-it-addsize', disabled: variants.length >= 12, onclick: () => { variants.push({ id: newKey('v'), name: '', price: '' }); drawVariants(); (vList.querySelectorAll<HTMLInputElement>('.sh-vname')[variants.length - 1])?.focus(); } }, t('cat.addSize')));
+    vList.append(el('button', { type: 'button', class: 'u-btn alt sm', id: 'sh-it-addsize', disabled: variants.length >= 12, onclick: () => { variants.push({ id: newKey('v'), name: '', price: '', stock: '' }); drawVariants(); (vList.querySelectorAll<HTMLInputElement>('.sh-vname')[variants.length - 1])?.focus(); } }, t('cat.addSize')));
   };
   drawVariants();
+  /* 0.8: stock count (stock counts on), option groups, a photo */
+  const stockIn = el('input', { type: 'text', id: 'sh-it-stock', inputmode: 'numeric', autocomplete: 'off', class: 'sh-short', placeholder: t('stock.countPh') });
+  stockIn.value = item?.stock === undefined ? '' : String(item.stock);
+  const stockRow = stockOn ? el('div', { class: 'u-set', id: 'sh-it-stockrow' }, el('div', {}, el('b', {}, el('label', { for: 'sh-it-stock' }, t('stock.inStock'))), el('small', {}, t('stock.inStockHelp'))), stockIn) : null;
+  const picked = new Set(item?.groups ?? []);
+  const groupBox = app.groups.length ? el('fieldset', { class: 'sh-it-groups', id: 'sh-it-groups' }, el('legend', { class: 'sh-label' }, t('opt.options')), ...app.groups.map((g) => {
+    const box = el('input', { type: 'checkbox', class: 'sh-tick', id: 'sh-it-g-' + g.id });
+    box.checked = picked.has(g.id);
+    box.addEventListener('change', () => (box.checked ? picked.add(g.id) : picked.delete(g.id)));
+    return el('label', { class: 'sh-g-item', for: 'sh-it-g-' + g.id }, box, el('span', {}, el('b', {}, g.name), ' ', el('small', {}, g.options.map((o) => o.name).join(', '))));
+  })) : null;
+  let photo = item ? app.photos.get(item.id) ?? '' : '';
+  let photoChanged = false;
+  const photoHost = el('div', { class: 'sh-it-photo', id: 'sh-it-photo' });
+  const photoFile = el('input', { type: 'file', accept: 'image/*', id: 'sh-it-photofile', class: 'ap-offscreen', tabindex: '-1', 'aria-hidden': 'true' });
+  const drawPhoto = (msgText = '') => {
+    clear(photoHost);
+    photoHost.append(
+      photo ? el('img', { class: 'sh-it-photoimg', src: photo, alt: '' }) : el('span', { class: 'sh-s-logonone', 'aria-hidden': 'true' }, '+'),
+      el('div', { class: 'sh-s-logot' },
+        el('b', {}, t('photo.title'), el('span', { class: 'sh-opt' }, t('till.optional'))),
+        el('small', {}, msgText || t('photo.help')),
+        el('span', { class: 'u-row' },
+          el('button', { type: 'button', class: 'u-btn alt sm', id: 'sh-it-photo-pick', onclick: () => photoFile.click() }, photo ? t('settings.logoChange') : t('photo.pick')),
+          photo ? el('button', { type: 'button', class: 'u-btn alt sm', id: 'sh-it-photo-x', onclick: () => { photo = ''; photoChanged = true; drawPhoto(); drawPreview(); } }, t('settings.logoRemove')) : null)),
+    );
+  };
+  photoFile.addEventListener('change', () => {
+    const f = photoFile.files?.[0];
+    photoFile.value = '';
+    if (!f) return;
+    void photoFrom(f).then((url) => {
+      if (!url) return drawPhoto(t('photo.bad'));
+      photo = url;
+      photoChanged = true;
+      drawPhoto();
+      drawPreview();
+    });
+  });
+  drawPhoto();
+  const photosOk = app.deps.store.photosOk() && !app.demo;
   const more = el('details', { class: 'sh-s-more sh-it-more', id: 'sh-it-more', ...(item && (item.code || item.variants || item.askPrice || item.favourite || item.hidden) ? { open: true } : {}) },
     el('summary', {}, t('cat.moreOptions')),
     favRow,
+    stockRow,
+    groupBox,
+    photosOk ? photoHost : null,
+    photosOk ? photoFile : null,
     el('p', { class: 'sh-label' }, t('cat.sizes')),
     el('p', { class: 'u-help' }, t('cat.sizesHelp')),
     vList,
@@ -181,7 +256,22 @@ export function openItemSheet(app: ShopApp, item: QuickItem | null, opener: Elem
         more.open = true;
         return;
       }
-      vs.push({ id: x.id, name: cleanName(x.name, 24), price: vp.toString() });
+      const vst = stockOn ? readCount(x.stock) : (item?.variants?.find((y) => y.id === x.id)?.stock ?? null);
+      if (vst === false) {
+        msg.textContent = t('stock.badCount');
+        msg.className = 'u-help u-bad';
+        more.open = true;
+        return;
+      }
+      vs.push({ id: x.id, name: cleanName(x.name, 24), price: vp.toString(), ...(vst !== null ? { stock: vst } : {}) });
+    }
+    const st = stockOn ? readCount(stockIn.value) : (item?.stock ?? null);
+    if (st === false) {
+      msg.textContent = t('stock.badCount');
+      msg.className = 'u-help u-bad';
+      more.open = true;
+      stockIn.focus();
+      return;
     }
     const extra = {
       ...(catSel.value && catSel.value !== '+new' ? { category: catSel.value } : {}),
@@ -190,6 +280,11 @@ export function openItemSheet(app: ShopApp, item: QuickItem | null, opener: Elem
       ...(ask ? { askPrice: true } : {}),
       ...(favIn.checked ? { favourite: true } : {}),
       ...(hidIn.checked ? { hidden: true } : {}),
+      ...(st !== null ? { stock: st } : {}),
+      ...(picked.size ? { groups: app.groups.filter((g) => picked.has(g.id)).map((g) => g.id) } : {}),
+      // Kept as they were: sold out today, when it ran out, a photo.
+      ...(item?.soldOut !== undefined ? { soldOut: item.soldOut } : {}),
+      ...(item?.outAt !== undefined ? { outAt: item.outAt } : {}),
     };
     if (!n) {
       msg.textContent = t('items.giveTheItemA');
@@ -206,10 +301,17 @@ export function openItemSheet(app: ShopApp, item: QuickItem | null, opener: Elem
     }
     const p = (v ?? BigInt((vs[0] as Variant).price)).toString();
     let list = app.items.slice();
-    if (editing) list = list.map((i) => (i.id === item.id ? { id: i.id, name: n, price: p, currency: cur, colour, ...extra } : i));
+    const id = editing ? item.id : newKey('i');
+    if (photoChanged && !app.savePhoto(id, photo)) {
+      msg.textContent = t('photo.full');
+      msg.className = 'u-help u-bad';
+      return;
+    }
+    const hasPhoto = photoChanged ? !!photo : !!item?.photo;
+    if (editing) list = list.map((i) => (i.id === item.id ? { id: i.id, name: n, price: p, currency: cur, colour, ...extra, ...(hasPhoto ? { photo: true } : {}) } : i));
     else {
       if (list.length >= MAX_ITEMS) return;
-      list.push({ id: newKey('i'), name: n, price: p, currency: cur, colour, ...extra });
+      list.push({ id, name: n, price: p, currency: cur, colour, ...extra, ...(hasPhoto ? { photo: true } : {}) });
     }
     app.saveItems(list);
     m.close();
@@ -230,6 +332,20 @@ export function openItemSheet(app: ShopApp, item: QuickItem | null, opener: Elem
     }
   });
   const sym = isFiat(cur) ? el('span', { class: 'sh-it-sym', 'aria-hidden': 'true' }, CURRENCY_SYMBOL[cur]) : el('span', { class: 'sh-it-sym is-doge', 'aria-hidden': 'true' }, 'DOGE');
+  // 0.8: "Sold out today" first, one tap (it ends by itself at midnight, or at Close the day).
+  if (editing) {
+    const out = soldOutToday(item, app.now());
+    m.body.append(el('button', { type: 'button', class: 'sh-soldout' + (out ? ' is-on' : ''), id: 'sh-it-soldout', 'aria-pressed': String(out), onclick: () => {
+      const before = app.items;
+      app.saveItems(app.items.map((i) => (i.id === item.id ? setSoldOut(i, !out, app.now()) : i)));
+      m.close();
+      app.afterItems();
+      app.undoable(out ? t('stock.backOn', { name: item.name }) : t('stock.markedOut', { name: item.name }), () => {
+        app.saveItems(before);
+        app.afterItems();
+      });
+    } }, el('span', { class: 'sh-soldout-i', 'aria-hidden': 'true' }, out ? '↺' : '⦸'), el('span', {}, el('b', {}, out ? t('stock.backOnSale') : t('stock.soldOutToday')), el('small', {}, out ? t('stock.backOnSaleHelp') : t('stock.soldOutHelp')))));
+  }
   m.body.append(
     el('label', { for: 'sh-it-name' }, t('items.name')),
     name,
@@ -307,7 +423,10 @@ export function openVariantSheet(app: ShopApp, it: QuickItem, opener: Element | 
   if (title) title.textContent = it.name;
   const grid = el('div', { class: 'sh-vgrid', role: 'group', 'aria-label': t('cat.chooseSize', { name: it.name }) });
   for (const v of it.variants ?? []) {
-    grid.append(el('button', { type: 'button', class: 'sh-vbtn', 'data-variant': v.id, onclick: () => { m.close(); app.tapItem(it, opener, v); } }, el('b', {}, v.name), el('span', {}, moneyText(BigInt(v.price), it.currency))));
+    // 0.8: a size with nothing left is greyed (stock counts on); a few left say so.
+    const chk = canAdd(it, v, app.cart.lines, app.now(), app.stockRules());
+    const left = app.cfg.stock ? countOf(it, v) : undefined;
+    grid.append(el('button', { type: 'button', class: 'sh-vbtn' + (chk.ok ? '' : ' is-out'), 'data-variant': v.id, disabled: !chk.ok, onclick: () => { m.close(); app.tapItem(it, opener, v); } }, el('b', {}, v.name), el('span', {}, moneyText(BigInt(v.price), it.currency)), !chk.ok ? el('small', {}, t('stock.soldOut')) : left !== undefined && left <= app.cfg.stockLow ? el('small', {}, t('stock.left', { n: Math.max(0, left) })) : null));
   }
   m.body.append(grid);
   m.foot.append(el('button', { type: 'button', class: 'u-btn alt sm', onclick: () => m.close() }, t('discount.cancel')));

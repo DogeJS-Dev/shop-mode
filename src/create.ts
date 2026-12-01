@@ -87,7 +87,7 @@ export function createSale(input: NewSaleInput): NewSaleResult {
   }
   const tv = input.totals;
   if (tv) {
-    if (input.lines && input.lines.length) sale.lines = input.lines.map((l) => ({ name: l.name.slice(0, 40), qty: l.qty, unit: l.unit }));
+    if (input.lines && input.lines.length) sale.lines = input.lines.map((l) => ({ name: l.name.slice(0, 40), qty: l.qty, unit: l.unit, ...(l.ref ? { ref: l.ref.slice(0, 90) } : {}), ...(l.opts?.length ? { opts: l.opts.slice(0, 20).map((o) => ({ name: o.name.slice(0, 40), price: o.price })) } : {}) }));
     sale.subtotal = tv.subtotal.toString();
     if (tv.tax > 0n) {
       sale.tax = tv.tax.toString();

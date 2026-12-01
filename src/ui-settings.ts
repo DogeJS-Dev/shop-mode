@@ -1,7 +1,7 @@
 /** Settings (one dialog, grouped) and the quick items editor. */
 import type { ShopApp } from './app.js';
 import { hhmm } from './app.js';
-import { addressNetwork, AUTO_NEW, BUFFER_BP, DEFAULT_EXPLORER, DEFAULT_FOOTER, formatTaxPercent, parseTaxPercent, SALE_TIMEOUTS, validExplorer, type AutoNew, type Buffer, type Config, type SaleTimeout, type Theme } from './config.js';
+import { addressNetwork, AUTO_NEW, BUFFER_BP, DEFAULT_EXPLORER, DEFAULT_FOOTER, formatTaxPercent, parseTaxPercent, SALE_TIMEOUTS, STOCK_LOW, validExplorer, type StockLow, type AutoNew, type Buffer, type Config, type SaleTimeout, type Theme } from './config.js';
 import { chime, unlockAudio } from './sound.js';
 import { checkServer, type Source } from './detect.js';
 import { clear, el } from './dom.js';
@@ -384,6 +384,15 @@ export function openSettings(app: ShopApp, opener: Element, focusId?: string): v
   taxNo.addEventListener('input', () => set({ taxNumber: taxNo.value.trim().slice(0, 40) }));
   const buzzSw = sw('sh-s-buzz', t('settings.buzzWhenPaid'), t('settings.buzzHelp'), app.cfg.buzz, (v) => set({ buzz: v }));
   const leftSw = sw('sh-s-left', t('settings.leftHand'), t('settings.leftHandHelp'), app.cfg.leftHand, (v) => { set({ leftHand: v }); app.applyTheme(); });
+  const lowSel = el('select', { id: 'sh-s-stocklow' }, ...STOCK_LOW.map((n) => el('option', { value: String(n), selected: app.cfg.stockLow === n }, t('settings.stockLowN', { n }))));
+  lowSel.addEventListener('change', () => {
+    set({ stockLow: Number(lowSel.value) as StockLow });
+    app.afterItems();
+  });
+  const stockMore = el('div', { class: 'sh-s-sub', id: 'sh-s-stockmore', hidden: !app.cfg.stock },
+    el('div', { class: 'u-set' }, el('div', {}, el('b', {}, el('label', { for: 'sh-s-stocklow' }, t('settings.stockLow'))), el('small', {}, t('settings.stockLowHelp'))), lowSel),
+    sw('sh-s-oversell', t('settings.oversell'), t('settings.oversellHelp'), app.cfg.oversell, (v) => { set({ oversell: v }); app.afterItems(); }),
+  );
   const displayRow = el('div', { class: 'u-set', id: 'sh-s-displayrow' }, el('div', {}, el('b', {}, t('settings.customerDisplay')), el('small', {}, t('settings.customerDisplayHelp'))), el('button', { type: 'button', class: 'u-btn alt sm', id: 'sh-s-display', disabled: demo || typeof BroadcastChannel === 'undefined', onclick: () => app.openDisplay() }, t('settings.customerDisplayOpen')));
   const adv = el('details', { class: 'sh-s-adv', id: 'sh-s-adv' }) as HTMLDetailsElement;
   adv.open = !!app.deps.store.loadUi().advanced;
@@ -406,6 +415,10 @@ export function openSettings(app: ShopApp, opener: Element, focusId?: string): v
       el('div', { class: 'u-set' }, el('div', {}, el('b', {}, t('till.items3')), itemsLine), el('button', { type: 'button', class: 'u-btn alt sm', id: 'sh-s-items', onclick: () => { m.close(); openCatalogue(app, null); } }, t('cat.openCatalogue'))),
       el('div', { class: 'u-set' }, el('div', {}, el('b', {}, el('label', { for: 'sh-s-tax' }, t('settings.salesTax'))), taxState), el('div', { class: 'sh-taxrow' }, taxIn, taxMode)),
       sw('sh-s-tips', t('settings.askForATip'), t('settings.theCustomerScreenOffers'), app.cfg.tips, (v) => set({ tips: v })),
+      // 0.8: off until wanted.
+      demo ? null : sw('sh-s-tabs', t('settings.tabs'), t('settings.tabsHelp'), app.cfg.tabs, (v) => { set({ tabs: v }); app.refreshChrome(); if (app.view === 'till') app.renderSide(); }),
+      demo ? null : sw('sh-s-stock', t('settings.stock'), t('settings.stockHelp'), app.cfg.stock, (v) => { set({ stock: v }); stockMore.hidden = !v; app.afterItems(); }),
+      demo ? null : stockMore,
       displayRow,
     ),
     group(

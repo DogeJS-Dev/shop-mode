@@ -2,7 +2,8 @@
 import { lineTotal, moneyText } from './cart.js';
 import { CURRENCY_SYMBOL, formatScaled, isFiat } from './money.js';
 import { formatDogeText } from './money.js';
-import type { Sale } from './sale.js';
+import { refundedOf, refundKind, type RefundEntry, type Sale } from './sale.js';
+import { optsText } from './cart.js';
 import { DEFAULT_FOOTER, explorerLink, formatTaxPercent, type Config } from './config.js';
 import { t } from './i18n.js';
 
@@ -26,7 +27,7 @@ export interface Receipt {
   /** A short reference for the sale ("A1B2C"). */
   ref: string;
   /** Item rows: "2 x Flat white" and its amount; empty for a plain amount. */
-  items: { name: string; qty: number; each: string; amount: string }[];
+  items: { name: string; qty: number; each: string; amount: string; opts?: string }[];
   /** Subtotal, tax, tip (when there are any), then the total (strong). */
   sums: ReceiptRow[];
   /** The total in the shop's currency (or DOGE for a DOGE sale). */
@@ -61,7 +62,7 @@ export function receiptOf(s: Sale, shop: ReceiptShop): Receipt {
   const c = s.currency;
   const items = (s.lines ?? []).map((l) => {
     const unit = BigInt(l.unit);
-    return { name: l.name, qty: l.qty, each: moneyText(unit, c), amount: moneyText(lineTotal({ unit, qty: l.qty }), c) };
+    return { name: l.name, qty: l.qty, each: moneyText(unit, c), amount: moneyText(lineTotal({ unit, qty: l.qty }), c), ...(l.opts?.length ? { opts: optsText(l.opts) } : {}) };
   });
   const sums: ReceiptRow[] = [];
   const fiat = isFiat(c) && s.fiatMinor !== undefined;
@@ -75,11 +76,15 @@ export function receiptOf(s: Sale, shop: ReceiptShop): Receipt {
   }
   if (s.tip) sums.push({ label: t('till.tip'), value: moneyText(BigInt(s.tip), c) });
   sums.push({ label: t('till.total'), value: total, strong: true });
+  // 0.8: refunds paid from the shop's wallet are listed under the total.
+  const back = refundedOf(s);
+  if (back > 0n) sums.push({ label: t('receipt.refunded'), value: '−' + moneyText(back, c) });
   const rate = s.rateE8 && isFiat(c) ? `1 DOGE = ${CURRENCY_SYMBOL[c]}${formatScaled(BigInt(s.rateE8), 8, 2)}` : '';
   const txids = s.txid ? (s.txids && s.txids.length > 1 ? s.txids : [s.txid]) : [];
   const txid = s.txid ?? '';
   let status: Receipt['status'];
   if (s.refund) status = { kind: 'refunded', text: t('till.refunded') + (s.refund.note ? ': ' + s.refund.note : '') };
+  else if (refundKind(s)) status = { kind: 'refunded', text: refundKind(s) === 'full' ? t('till.refunded') : t('refund.partRefunded') };
   else if (s.status === 'paid') status = { kind: 'paid', text: t('receipt.paidWithDogecoin') };
   else if (s.status === 'marked') status = { kind: 'marked', text: t('receipt.paidWithDogecoinChecked') };
   else if (s.status === 'cancelled') status = { kind: 'cancelled', text: t('receipt.cancelled') };
@@ -122,7 +127,10 @@ export function receiptText(r: Receipt, fmtTime: (tv: number) => string): string
   if (r.line) out.push(r.line);
   if (r.taxNumber) out.push(r.taxNumber);
   out.push(t('receipt.sale', { amount: fmtTime(r.time), ref: r.ref }), '');
-  for (const i of r.items) out.push(`${i.qty} x ${i.name}  ${i.amount}`);
+  for (const i of r.items) {
+    out.push(`${i.qty} x ${i.name}  ${i.amount}`);
+    if (i.opts) out.push(`   + ${i.opts}`);
+  }
   if (r.items.length) out.push('');
   for (const s of r.sums) out.push(s.strong ? t('receipt.total', { value: s.value }) : `${s.label}: ${s.value}`);
   if (r.doge !== r.total) out.push(t('receipt.paidInDoge', { doge: r.doge }));
@@ -134,5 +142,22 @@ export function receiptText(r: Receipt, fmtTime: (tv: number) => string): string
   if (r.note) out.push(t('receipt.note', { note: r.note }));
   if (r.demo) out.push(t('receipt.demoSaleOnThe'));
   if (r.footer) out.push('', r.footer);
+  return out.join('\n');
+}
+
+/** 0.8: the receipt for one refund (shared or printed when it is marked sent). */
+export function refundReceiptText(s: Sale, e: RefundEntry, shop: ReceiptShop, fmtTime: (tv: number) => string): string {
+  const o = typeof shop === 'string' ? { shopName: shop } : shop;
+  const out: string[] = [o.shopName || t('till.receipt')];
+  if (o.receiptLine) out.push(o.receiptLine);
+  if (o.taxNumber) out.push(o.taxNumber);
+  out.push(t('refund.receiptTitle'), t('refund.forSale', { ref: s.id.slice(-5).toUpperCase(), time: fmtTime(s.createdAt) }), '');
+  out.push(t('refund.receiptAmount', { amount: moneyText(BigInt(e.amount), s.currency) }));
+  if (s.currency !== 'DOGE') out.push(t('receipt.paidInDoge', { doge: formatDogeText(BigInt(e.koinu), true) + ' DOGE' }));
+  out.push(t('refund.receiptTo', { to: e.to }), t('refund.receiptWhen', { time: fmtTime(e.sentAt ?? e.at) }));
+  if (e.txid) out.push(t('receipt.text', { v: t('receipt.transaction'), join: e.txid }));
+  if (e.note) out.push(t('receipt.note', { note: e.note }));
+  if (e.by) out.push(`${t('staff.servedBy')}: ${e.by}`);
+  if (o.receiptFooter) out.push('', o.receiptFooter);
   return out.join('\n');
 }

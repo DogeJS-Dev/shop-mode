@@ -2,10 +2,13 @@
 import type { ShopApp } from './app.js';
 import { dayName, fullTime, hhmm } from './app.js';
 import { clear, copyWithFlash, el } from './dom.js';
-import { dayReport, fiatText, hourRange, perCurrencyText, salesDays } from './history.js';
+import { fiatText, hourRange, perCurrencyText, rangeReport, salesDays } from './history.js';
 import { CURRENCY_SYMBOL, formatDogeText, formatFiat, formatScaled, isFiat } from './money.js';
 import { moneyText } from './cart.js';
-import { saleState, startOfDay, startOfNextDay, type Sale } from './sale.js';
+import { refundKind, refundableOf, saleState, startOfDay, startOfNextDay, type Sale } from './sale.js';
+import { openRefund, refundRows } from './ui-refund.js';
+import { ranOut } from './stock.js';
+import { optsText } from './cart.js';
 import { SALES_WARN_AT } from './backup.js';
 import { MAX_SALES, windowStart } from './store.js';
 import { salesToCsv } from './csv.js';
@@ -21,7 +24,7 @@ let everywhere = false;
 
 function matchesFilter(s: Sale, f: Filter): boolean {
   if (f === 'all') return true;
-  if (f === 'refunded') return !!s.refund;
+  if (f === 'refunded') return !!s.refund || !!refundKind(s);
   if (f === 'paid') return (s.status === 'paid' || s.status === 'marked') && !s.refund;
   return s.status === 'waiting' || s.status === 'expired' || s.status === 'cancelled';
 }
@@ -30,7 +33,7 @@ function matchesFilter(s: Sale, f: Filter): boolean {
 export function matchesQuery(app: Pick<ShopApp, 'amountText'>, s: Sale, q: string): boolean {
   const tv = q.trim().toLowerCase();
   if (!tv) return true;
-  const hay = [s.note, ...(s.lines ?? []).map((l) => l.name), app.amountText(s), s.txid ?? '', s.id.slice(-5), s.refund?.note ?? ''].join(' ').toLowerCase();
+  const hay = [s.note, ...(s.lines ?? []).map((l) => l.name + ' ' + optsText(l.opts)), app.amountText(s), s.txid ?? '', s.id.slice(-5), s.refund?.note ?? '', s.tab ?? ''].join(' ').toLowerCase();
   const bare = hay.replace(/[^\d.a-z ]/g, '');
   return tv.split(/\s+/).every((w) => hay.includes(w) || bare.includes(w.replace(/[^\d.a-z]/g, '')));
 }
@@ -65,7 +68,8 @@ export function renderToday(app: ShopApp): void {
   const day = app.todayDay;
   const loaded = daySales(app, day);
   const all = loaded ?? [];
-  const r = dayReport(all, day);
+  // 0.8: refunds count on the day they were sent, also for sales of earlier days that are in memory.
+  const r = rangeReport(all, day, startOfNextDay(day), mem);
   const today = startOfDay(app.now());
   const days = salesDays(mem);
   const db = app.deps.store.mode === 'idb' && !app.demo;
@@ -109,6 +113,13 @@ export function renderToday(app: ShopApp): void {
   if (tax) stats.append(stat(t('till.tax'), tax));
   if (disc) stats.append(stat(t('today.discounts'), disc));
   if (r.markedByHand) stats.append(stat(t('today.markedByHand'), String(r.markedByHand)));
+  // 0.8: what ran out that day (marked sold out, or the stock count reached 0).
+  const outs = ranOut(app.items, day, startOfNextDay(day));
+  if (outs.length) stats.append(stat(t('today.ranOut'), outs.join(', '), 'sh-ranout'));
+  if (r.refundCount) {
+    stats.append(stat(t('today.refunds'), '−' + perCurrencyText(r.refunds), 'sh-total-refunds'));
+    stats.append(stat(t('today.net'), moneyText(r.net, r.main), 'sh-total-net'));
+  }
   const summary = el('section', { class: 'sh-summary', 'aria-labelledby': 'sh-dayname' }, el('p', { class: 'sh-bigtotal', id: 'sh-total' }, big), stats);
 
   // By-hour bars
@@ -298,9 +309,12 @@ export function openDetails(app: ShopApp, id: string, opener: Element): void {
   } else dl.append(row(t('receipt.transaction'), s.status === 'marked' ? (s.offline ? t('today.markedPaidByHand') : t('sale.markedPaidByHand')) : t('today.notKnownYet')));
   if (s.txid && s.confirmations !== undefined) dl.append(row(t('today.confirmations'), t('today.needed', { confirmations: s.confirmations, needConfirmations: s.needConfirmations })));
   if (s.refund) dl.append(row(t('today.refund'), `${fullTime(s.refund.at)}${s.refund.note ? ': ' + s.refund.note : ''}`));
+  if (s.tab) dl.append(row(t('tabs.tab'), s.tab));
   dl.append(row(t('receipt.network'), s.network === 'mainnet' ? t('today.mainNetwork') : t('print.testNetwork')));
   if (s.staff) dl.append(row(t('staff.servedBy'), s.staff));
   m.body.append(dl);
+  const rf = refundRows(app, s);
+  if (rf) m.body.append(el('h4', { class: 'sh-label' }, t('refund.refunds')), rf);
   // The sale's history: every change, in order, never rewritten.
   const hist = [{ at: s.createdAt, ev: 'made', by: s.staff }, ...(s.log ?? [])];
   if (hist.length > 1) {
@@ -316,7 +330,8 @@ export function openDetails(app: ShopApp, id: string, opener: Element): void {
     if (app.serverUrl() && !app.demo) m.foot.append(el('button', { type: 'button', class: 'u-btn alt sm', onclick: () => { void app.checkNow(s.id).then(() => { m.close(); app.render(); }); } }, t('till.checkNow')));
     if (s.status === 'waiting' && !app.activeSale()) m.foot.append(el('button', { type: 'button', class: 'u-btn sm', onclick: () => { m.close(); app.activeId = s.id; app.view = 'till'; app.render(); } }, t('today.showQr')));
   } else if (s.status === 'paid' || s.status === 'marked') {
-    if (!s.refund) m.foot.append(el('button', { type: 'button', class: 'u-btn alt sm', id: 'sh-d-refund', onclick: (e) => app.guard(t('today.enterTheStaffPin'), () => askRefund(app, s.id, e.currentTarget as Element), e.currentTarget as Element) }, t('today.noteARefund')));
+    if (!s.refund && refundableOf(s) > 0n && !app.demo) m.foot.append(el('button', { type: 'button', class: 'u-btn alt sm', id: 'sh-d-refund', onclick: (e) => app.guard(t('today.enterTheStaffPin'), () => { m.close(); openRefund(app, s.id, opener); }, e.currentTarget as Element) }, t('refund.button')));
+    else if (!s.refund && app.demo) m.foot.append(el('button', { type: 'button', class: 'u-btn alt sm', id: 'sh-d-refund', onclick: (e) => askRefund(app, s.id, e.currentTarget as Element) }, t('today.noteARefund')));
     m.foot.append(el('button', { type: 'button', class: 'u-btn sm', id: 'sh-d-receipt', onclick: (e) => { m.close(); openReceipt(app, s.id, opener ?? e.currentTarget); } }, t('till.receipt')));
   } else m.foot.append(el('button', { type: 'button', class: 'u-btn sm', onclick: () => m.close() }, t('till.close')));
   m.open(opener);
@@ -349,6 +364,6 @@ function askRefund(app: ShopApp, id: string, opener: Element | null): void {
 
 /** One word or two for an entry of a sale's history. */
 function historyText(ev: string): string {
-  const map: Record<string, string> = { made: t('hist.made'), seen: t('hist.seen'), paid: t('hist.paid'), partial: t('hist.partial'), mark: t('hist.mark'), cancel: t('hist.cancel'), refund: t('hist.refund'), expire: t('hist.expire') };
+  const map: Record<string, string> = { made: t('hist.made'), seen: t('hist.seen'), paid: t('hist.paid'), partial: t('hist.partial'), mark: t('hist.mark'), cancel: t('hist.cancel'), refund: t('hist.refund'), expire: t('hist.expire'), 'refund-start': t('hist.refundStart'), 'refund-sent': t('hist.refundSent'), 'refund-seen': t('hist.refundSeen'), 'refund-drop': t('hist.refundDrop') };
   return map[ev] ?? ev;
 }

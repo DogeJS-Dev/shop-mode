@@ -1,6 +1,7 @@
 import { formatFiat, formatScaled, isFiat } from './money.js';
 import { STATUS_LABEL, type Sale } from './sale.js';
 import { decimalsOf } from './cart.js';
+import { refundedOf } from './sale.js';
 
 /** One CSV field: quoted when needed, quotes doubled, and a leading = + - @ tab or CR neutralised so a spreadsheet never runs it as a formula. */
 export function csvField(value: string): string {
@@ -10,7 +11,8 @@ export function csvField(value: string): string {
 }
 
 /** The 0.2 columns first (spreadsheets made from older exports keep working), then the 0.3 ones. */
-const HEADER = ['Date (UTC)', 'Status', 'Amount', 'Currency', 'DOGE (exact)', 'Rate (per DOGE)', 'Rate source', 'Note', 'Transaction id', 'Network', 'Address', 'Demo', 'Items', 'Subtotal', 'Tax', 'Tip', 'Refund', 'Local time', 'Discount'];
+/** 0.8 adds, at the end: the options of each line, the amount refunded from the shop's wallet, each refund, the tab. */
+const HEADER = ['Date (UTC)', 'Status', 'Amount', 'Currency', 'DOGE (exact)', 'Rate (per DOGE)', 'Rate source', 'Note', 'Transaction id', 'Network', 'Address', 'Demo', 'Items', 'Subtotal', 'Tax', 'Tip', 'Refund', 'Local time', 'Discount', 'Options', 'Refunded amount', 'Refunds', 'Tab'];
 
 function localIso(tv: number): string {
   const d = new Date(tv);
@@ -37,13 +39,17 @@ export function saleRow(s: Sale): string[] {
     s.network,
     s.address,
     s.demo ? 'yes' : '',
-    (s.lines ?? []).map((l) => `${l.qty} x ${l.name} @ ${formatScaled(BigInt(l.unit), decimalsOf(s.currency), 2)}`).join('; '),
+    (s.lines ?? []).map((l) => `${l.qty} x ${l.name}${l.opts?.length ? ' + ' + l.opts.map((o) => o.name).join(' + ') : ''} @ ${formatScaled(BigInt(l.unit), decimalsOf(s.currency), 2)}`).join('; '),
     s.subtotal !== undefined ? formatScaled(BigInt(s.subtotal), decimalsOf(s.currency), 2) : '',
     s.tax ? formatScaled(BigInt(s.tax), decimalsOf(s.currency), 2) + (s.taxIncluded ? ' (included)' : '') : '',
     s.tip ? formatScaled(BigInt(s.tip), decimalsOf(s.currency), 2) : '',
     s.refund ? 'yes' + (s.refund.note ? ': ' + s.refund.note : '') : '',
     localIso(s.createdAt),
     s.discount ? formatScaled(BigInt(s.discount), decimalsOf(s.currency), 2) + (s.discountLabel && s.discountLabel.endsWith('%') ? ' (' + s.discountLabel + ')' : '') : '',
+    (s.lines ?? []).flatMap((l) => (l.opts ?? []).map((o) => `${l.qty} x ${o.name} @ ${formatScaled(BigInt(o.price), decimalsOf(s.currency), 2)}`)).join('; '),
+    refundedOf(s) > 0n ? formatScaled(refundedOf(s), decimalsOf(s.currency), 2) : '',
+    (s.refunds ?? []).map((r) => `${iso(r.sentAt ?? r.at)} ${r.state} ${formatScaled(BigInt(r.amount), decimalsOf(s.currency), 2)} = ${formatScaled(BigInt(r.koinu), 8)} DOGE to ${r.to}${r.txid ? ' tx ' + r.txid : ''}`).join('; '),
+    s.tab ?? '',
   ];
 }
 

@@ -327,7 +327,7 @@ describe('history, receipts and CSV', () => {
   it('CSV keeps the 0.2 columns first and adds items, subtotal, tax, tip, refund', () => {
     const csv = salesToCsv(sales.slice(0, 3));
     const [head, first, , third] = csv.replace('﻿', '').split('\r\n');
-    expect(head).toBe('Date (UTC),Status,Amount,Currency,DOGE (exact),Rate (per DOGE),Rate source,Note,Transaction id,Network,Address,Demo,Items,Subtotal,Tax,Tip,Refund,Local time,Discount');
+    expect(head).toBe('Date (UTC),Status,Amount,Currency,DOGE (exact),Rate (per DOGE),Rate source,Note,Transaction id,Network,Address,Demo,Items,Subtotal,Tax,Tip,Refund,Local time,Discount,Options,Refunded amount,Refunds,Tab'); // 0.8 adds the last four
     expect(first).toContain(',2 x Tea @ 5.00,10.00,0.83,1.50,,');
     expect(third).toContain(',yes: cash back,');
   });

@@ -24,8 +24,34 @@ export const SALE_EXPIRES_MS = 24 * 60 * 60 * 1000;
 export interface SaleLine {
   name: string;
   qty: number;
+  /** Price of one, with its options. */
   unit: string;
+  /** 0.8: the item (and size) sold, "item" or "item:size" (stock counts, reports by category). */
+  ref?: string;
+  /** 0.8: options chosen for each item of the line ("Oat milk" +0.50). */
+  opts?: { name: string; price: string }[];
 }
+
+/**
+ * 0.8: a refund paid from the shop's own wallet (the till holds no keys, so it cannot send coins): the amount in
+ * the sale's currency, the DOGE that goes back, and the customer's address. "open" while the shop's wallet is
+ * being asked to pay it, "sent" once staff mark it sent, "seen" when the checking service saw it arrive,
+ * "dropped" when it was not paid after all. Entries are never removed; only their state moves on.
+ */
+export interface RefundEntry {
+  id: string;
+  at: number;
+  /** Minor units of the sale's currency (koinu for a DOGE sale). */
+  amount: string;
+  koinu: string;
+  to: string;
+  state: 'open' | 'sent' | 'seen' | 'dropped';
+  sentAt?: number;
+  txid?: string;
+  by?: string;
+  note?: string;
+}
+export const MAX_REFUNDS = 20;
 
 export interface Sale {
   id: string;
@@ -86,6 +112,11 @@ export interface Sale {
   log?: SaleLogEntry[];
   /** When the sale last changed (ms). */
   updatedAt?: number;
+  /* 0.8.0 */
+  /** Refunds paid back from the shop's wallet, full or in part (the sale stays in the takings; reports show them apart). */
+  refunds?: RefundEntry[];
+  /** It was parked as a tab under this name before it was charged. */
+  tab?: string;
 }
 
 /** One change to a sale: what happened, when, and who was serving. */
@@ -111,7 +142,9 @@ export type SaleEvent =
   | { type: 'mark'; at: number; offline?: boolean }
   | { type: 'cancel'; at: number }
   | { type: 'refund'; at: number; note: string }
-  | { type: 'expire' };
+  | { type: 'expire' }
+  | { type: 'refundStart'; entry: RefundEntry }
+  | { type: 'refundState'; id: string; state: 'sent' | 'seen' | 'dropped'; at: number; txid?: string };
 
 export function expiresAt(s: Pick<Sale, 'createdAt' | 'expiresAt'>): number {
   return s.expiresAt ?? s.createdAt + SALE_TIMEOUT_MS;
@@ -124,6 +157,23 @@ export function expiresAt(s: Pick<Sale, 'createdAt' | 'expiresAt'>): number {
  * never expires; it waits for its confirmations. Returns the same object when the event changes nothing.
  */
 export function transition(sale: Sale, ev: SaleEvent): Sale {
+  if (ev.type === 'refundStart') {
+    if ((sale.status !== 'paid' && sale.status !== 'marked') || sale.refund) return sale;
+    const list = sale.refunds ?? [];
+    if (list.length >= MAX_REFUNDS || list.some((r) => r.id === ev.entry.id)) return sale;
+    const amt = BigInt(ev.entry.amount);
+    if (amt <= 0n || amt > refundableOf(sale)) return sale;
+    return { ...sale, refunds: [...list, { ...ev.entry, state: 'open' }] };
+  }
+  if (ev.type === 'refundState') {
+    const list = sale.refunds ?? [];
+    const r = list.find((x) => x.id === ev.id);
+    // Only forward: open -> sent -> seen; open -> dropped. Nothing goes back.
+    const order = { open: 0, sent: 1, seen: 2, dropped: 3 } as const;
+    if (!r || r.state === 'dropped' || r.state === 'seen' || order[ev.state] <= order[r.state] || (ev.state === 'dropped' && r.state !== 'open')) return sale;
+    const next: RefundEntry = { ...r, state: ev.state, ...(ev.state === 'sent' ? { sentAt: ev.at } : {}), ...(ev.txid ? { txid: ev.txid } : {}) };
+    return { ...sale, refunds: list.map((x) => (x === r ? next : x)) };
+  }
   if (ev.type === 'refund') {
     if (sale.status !== 'paid' && sale.status !== 'marked') return sale;
     const note = ev.note.trim().slice(0, 200);
@@ -168,6 +218,29 @@ export function dueKoinu(s: Pick<Sale, 'koinu' | 'receivedKoinu' | 'txid'>): big
   if (s.txid || !s.receivedKoinu) return want;
   const got = BigInt(s.receivedKoinu);
   return got > 0n && got < want ? want - got : want;
+}
+
+/** What the sale took, in its currency's minor units (cents, or koinu for a DOGE sale). */
+export function paidAmountOf(s: Pick<Sale, 'currency' | 'fiatMinor' | 'koinu'>): bigint {
+  return s.currency !== 'DOGE' && s.fiatMinor !== undefined ? BigInt(s.fiatMinor) : BigInt(s.koinu);
+}
+/** Refunded so far (sent or seen), in the sale's currency. */
+export function refundedOf(s: Pick<Sale, 'refunds'>): bigint {
+  return (s.refunds ?? []).filter((r) => r.state === 'sent' || r.state === 'seen').reduce((a, r) => a + BigInt(r.amount), 0n);
+}
+/** What can still be refunded: the amount paid less every refund not dropped (open ones too, so nothing is paid twice). */
+export function refundableOf(s: Pick<Sale, 'currency' | 'fiatMinor' | 'koinu' | 'refunds' | 'refund'>): bigint {
+  if (s.refund) return 0n;
+  const taken = (s.refunds ?? []).filter((r) => r.state !== 'dropped').reduce((a, r) => a + BigInt(r.amount), 0n);
+  const left = paidAmountOf(s) - taken;
+  return left > 0n ? left : 0n;
+}
+/** "full" when every bit was paid back, "part" when some was, '' when none. */
+export function refundKind(s: Pick<Sale, 'currency' | 'fiatMinor' | 'koinu' | 'refunds' | 'refund'>): 'full' | 'part' | '' {
+  if (s.refund) return 'full';
+  const r = refundedOf(s);
+  if (r <= 0n) return '';
+  return r >= paidAmountOf(s) ? 'full' : 'part';
 }
 
 export function isOpen(sale: Sale): boolean {

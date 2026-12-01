@@ -155,8 +155,8 @@ describe('catalogue', () => {
   });
   it('CSV: export and import round trip; update by code or name; new categories; skipped rows say why; formulas are defused', () => {
     const csv = catalogueToCsv(c);
-    expect(csv.split('\r\n')[0]).toBe('name,price,category,colour,code,variants,ask_price,favourite,hidden');
-    expect(csv).toContain('Latte,4.75,Coffee,plain,,Small=4.00|Large=5.25,no,no,no');
+    expect(csv.split('\r\n')[0]).toBe('name,price,category,colour,code,variants,ask_price,favourite,hidden,options,stock'); // 0.8: options, stock
+    expect(csv).toContain('Latte,4.75,Coffee,plain,,Small=4.00|Large=5.25,no,no,no,,');
     const back = importCsv(csv, { categories: [], items: [] }, 'USD');
     if ('error' in back) throw new Error(back.error);
     expect(back.added).toBe(6);
@@ -302,7 +302,7 @@ describe('IndexedDB store and the move from 0.5 (real 0.5.0 fixtures)', () => {
     expect(st.loadItems().length).toBe(8);
     expect(ls.getItem(KEYS.sales)).toBe(f.localStorage[KEYS.sales]); // old copy kept
     const meta = (await db.get<Meta>('meta'))!;
-    expect(meta).toMatchObject({ schema: 1, migratedFrom: '0.5', legacySales: 3 });
+    expect(meta).toMatchObject({ schema: 2, migratedFrom: '0.5', legacySales: 3 }); // 0.8: a moved 0.5 shop starts at schema 2
     // A second open does not move again (a sale deleted from the database stays deleted).
     await db.deleteSales([old[0]!.id]);
     await Store.open(ls, db, T0 + 1000);

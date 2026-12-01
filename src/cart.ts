@@ -36,6 +36,17 @@ export interface QuickItem {
   /* 0.7.0 */
   /** Added by a starter catalogue and not changed since ("Remove sample items" takes it away). */
   sample?: boolean;
+  /* 0.8.0 */
+  /** "Sold out today": the start of the local day it was marked (ms); it counts only on that day. */
+  soldOut?: number;
+  /** When it last ran out (marked sold out, or its stock count reached 0), for "What ran out" on the day report. */
+  outAt?: number;
+  /** Stock count (stock counts on); absent = not counted. Below 0 only when overselling is allowed. */
+  stock?: number;
+  /** Option groups (catalogue.groups ids), in the order the chooser shows them. */
+  groups?: string[];
+  /** A photo is kept for this item on this device (photos.ts; the picture itself is in the database). */
+  photo?: boolean;
 }
 
 /** A size or variant of an item, with its own price (minor units). */
@@ -43,7 +54,20 @@ export interface Variant {
   id: string;
   name: string;
   price: string;
+  /** 0.8: stock count of this size (stock counts on); absent = not counted. */
+  stock?: number;
 }
+
+/** 0.8: an option chosen for one item on a line ("Oat milk", +0.50 each). */
+export interface LineOption {
+  name: string;
+  /** Price of the option for one item, minor units (may be 0). */
+  price: string;
+}
+
+/** Largest and smallest stock count kept. */
+export const MAX_STOCK = 99_999;
+export const MIN_STOCK = -9_999;
 
 export interface CartLine {
   /** Unique within the cart. */
@@ -51,9 +75,13 @@ export interface CartLine {
   /** Set for lines that came from a quick item (tapping it again adds to the quantity). */
   itemId?: string;
   name: string;
-  /** Price of one, minor units. */
+  /** Price of one, minor units (with its options). */
   unit: bigint;
   qty: number;
+  /** 0.8: the item (and size) it came from, "item" or "item:size" (stock counts, reports). */
+  ref?: string;
+  /** 0.8: the options chosen (each item of the line has them). */
+  opts?: LineOption[];
 }
 
 export interface Cart {
@@ -95,11 +123,16 @@ export function emptyCart(currency: Currency): Cart {
  * Adds one of a quick item (or one more, when it is already in the cart). Items in another currency are refused.
  * With a variant, the line is "Latte (Large)" at the variant's price, counted apart from the other sizes.
  */
-export function addItem(cart: Cart, item: QuickItem, variant?: Variant): Cart {
+export function addItem(cart: Cart, item: QuickItem, variant?: Variant, opts: readonly (LineOption & { id: string })[] = []): Cart {
   if (item.currency !== cart.currency) return cart;
-  if (variant) item = { ...item, id: item.id + ':' + variant.id, name: item.name + ' (' + variant.name + ')', price: variant.price };
+  const ref = variant ? item.id + ':' + variant.id : item.id;
+  if (variant) item = { ...item, id: ref, name: item.name + ' (' + variant.name + ')', price: variant.price };
   if (BigInt(item.price) <= 0n) return cart;
-  const i = cart.lines.findIndex((l) => l.itemId === item.id);
+  // 0.8: options make their own line ("Latte (Large)" with oat milk is not the same as without).
+  const extra = opts.reduce((a, o) => a + BigInt(o.price), 0n);
+  const lineId = opts.length ? item.id + '+' + opts.map((o) => o.id).join(',') : item.id;
+  const unit = BigInt(item.price) + extra;
+  const i = cart.lines.findIndex((l) => l.itemId === lineId);
   if (i >= 0) {
     const l = cart.lines[i] as CartLine;
     if (l.qty >= MAX_QTY) return cart;
@@ -108,7 +141,19 @@ export function addItem(cart: Cart, item: QuickItem, variant?: Variant): Cart {
     return { ...cart, lines };
   }
   if (cart.lines.length >= MAX_LINES) return cart;
-  return { ...cart, lines: [...cart.lines, { key: newKey(), itemId: item.id, name: item.name, unit: BigInt(item.price), qty: 1 }] };
+  const line: CartLine = { key: newKey(), itemId: lineId, name: item.name, unit, qty: 1, ref };
+  if (opts.length) line.opts = opts.map((o) => ({ name: o.name, price: o.price }));
+  return { ...cart, lines: [...cart.lines, line] };
+}
+
+/** 0.8: a line's options: up to 20 of { name, price }. */
+export function isOpts(v: unknown): v is LineOption[] {
+  return Array.isArray(v) && v.length <= 20 && v.every((x) => { const o = x as Record<string, unknown> | null; return !!o && typeof o.name === 'string' && o.name.length <= 40 && typeof o.price === 'string' && /^\d{1,18}$/.test(o.price); });
+}
+
+/** "Oat milk, Extra shot" for a line's options ('' without). */
+export function optsText(opts: readonly LineOption[] | undefined): string {
+  return (opts ?? []).map((o) => o.name).join(', ');
 }
 
 /** Adds a typed amount as its own line. */
@@ -224,6 +269,9 @@ export function cleanName(v: string, max = 40): string {
   return v.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
 }
 
+const isTime = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0;
+export const isStock = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= MIN_STOCK && v <= MAX_STOCK;
+
 /** Reads stored items back, dropping anything malformed, at most MAX_ITEMS. */
 export function sanitizeItems(raw: unknown): QuickItem[] {
   if (!Array.isArray(raw)) return [];
@@ -248,7 +296,11 @@ export function sanitizeItems(raw: unknown): QuickItem[] {
       const vs: Variant[] = [];
       for (const v of o.variants.slice(0, 12)) {
         const x = v as Record<string, unknown> | null;
-        if (x && typeof x.id === 'string' && /^[\w-]{1,40}$/.test(x.id) && typeof x.name === 'string' && cleanName(x.name, 24) && money(x.price, false) && !vs.some((y) => y.id === x.id)) vs.push({ id: x.id, name: cleanName(x.name, 24), price: x.price as string });
+        if (x && typeof x.id === 'string' && /^[\w-]{1,40}$/.test(x.id) && typeof x.name === 'string' && cleanName(x.name, 24) && money(x.price, false) && !vs.some((y) => y.id === x.id)) {
+          const v: Variant = { id: x.id, name: cleanName(x.name, 24), price: x.price as string };
+          if (isStock(x.stock)) v.stock = x.stock;
+          vs.push(v);
+        }
       }
       if (vs.length) it.variants = vs;
     }
@@ -256,6 +308,14 @@ export function sanitizeItems(raw: unknown): QuickItem[] {
     if (o.favourite === true) it.favourite = true;
     if (o.hidden === true) it.hidden = true;
     if (o.sample === true) it.sample = true;
+    if (isTime(o.soldOut)) it.soldOut = o.soldOut;
+    if (isTime(o.outAt)) it.outAt = o.outAt;
+    if (isStock(o.stock)) it.stock = o.stock;
+    if (Array.isArray(o.groups)) {
+      const g = [...new Set(o.groups.filter((x): x is string => typeof x === 'string' && /^[\w-]{1,40}$/.test(x)))].slice(0, 8);
+      if (g.length) it.groups = g;
+    }
+    if (o.photo === true) it.photo = true;
     out.push(it);
   }
   return out;
@@ -278,11 +338,12 @@ export const DEMO_ITEMS: QuickItem[] = [
  * become that item at today's price, so tapping it again adds to them; the rest come back as they were sold.
  * Null when the sale was in another currency than `currency` or had no lines.
  */
-export function repeatCart(lines: readonly { name: string; qty: number; unit: string }[] | undefined, saleCurrency: Currency, items: readonly QuickItem[], currency: Currency): Cart | null {
+export function repeatCart(lines: readonly { name: string; qty: number; unit: string; opts?: LineOption[] }[] | undefined, saleCurrency: Currency, items: readonly QuickItem[], currency: Currency): Cart | null {
   if (!lines || lines.length === 0 || saleCurrency !== currency) return null;
   let cart = emptyCart(currency);
   for (const l of lines.slice(0, MAX_LINES)) {
-    const it = items.find((i) => i.name === l.name && i.currency === currency);
+    // Lines with options come back as they were sold (at that price, with the same options).
+    const it = l.opts?.length ? undefined : items.find((i) => i.name === l.name && i.currency === currency);
     const qty = Math.max(1, Math.min(MAX_QTY, Math.floor(l.qty)));
     if (it) {
       cart = addItem(cart, it);
@@ -291,6 +352,7 @@ export function repeatCart(lines: readonly { name: string; qty: number; unit: st
     } else if (/^\d{1,18}$/.test(l.unit) && BigInt(l.unit) > 0n) {
       cart = addCustom(cart, BigInt(l.unit), cleanName(l.name) || t('till.amount2'));
       const last = cart.lines[cart.lines.length - 1];
+      if (last && l.opts?.length) cart = { ...cart, lines: cart.lines.map((x) => (x === last ? { ...x, opts: l.opts?.map((o) => ({ name: o.name, price: o.price })) } : x)) };
       if (last) cart = setQty(cart, last.key, qty);
     }
   }

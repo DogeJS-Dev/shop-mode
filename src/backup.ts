@@ -3,7 +3,9 @@
  * in it (the till never has any). The staff PIN is left out, so a restored till starts unlocked.
  */
 import { sanitizeConfig, type Config } from './config.js';
-import { isLogo } from './store.js';
+import { isLogo, isPhoto, MAX_PHOTOS } from './store.js';
+import { sanitizeGroups, type OptionGroup } from './options.js';
+import { sanitizeTabs, type OpenTab } from './tabs.js';
 import { sanitizeItems, type QuickItem } from './cart.js';
 import { isSale } from './store.js';
 import { sanitizeCategories, type Category } from './catalogue.js';
@@ -25,14 +27,18 @@ export interface ShopData {
   categories?: Category[];
   /** 0.7: the shop's logo (data URL), when there is one. */
   logo?: string;
+  /** 0.8: option groups, open tabs, item photos (by item id). Files from 0.7 and before have none. */
+  groups?: OptionGroup[];
+  tabs?: OpenTab[];
+  photos?: Record<string, string>;
 }
 
 /** The backup file's text. No keys (the till has none), no PIN hashes (shop or staff). */
-export function makeBackup(d: ShopData, now: number, app = '0.7.0'): string {
+export function makeBackup(d: ShopData, now: number, app = '0.8.0'): string {
   const { pin: _pin, ...config } = d.config;
   const out = { ...config, staff: staffForBackup(d.config.staff) };
   // One sale per line keeps the file readable and quick to write for tens of thousands of sales.
-  const head = JSON.stringify({ format: BACKUP_FORMAT, version: BACKUP_VERSION, app, exportedAt: new Date(now).toISOString(), counts: { items: d.items.length, categories: d.categories?.length ?? 0, sales: d.sales.length }, config: out, categories: d.categories ?? [], ...(d.logo && isLogo(d.logo) ? { logo: d.logo } : {}), items: d.items }, null, 1);
+  const head = JSON.stringify({ format: BACKUP_FORMAT, version: BACKUP_VERSION, app, exportedAt: new Date(now).toISOString(), counts: { items: d.items.length, categories: d.categories?.length ?? 0, sales: d.sales.length, ...(d.tabs?.length ? { tabs: d.tabs.length } : {}), ...(d.photos && Object.keys(d.photos).length ? { photos: Object.keys(d.photos).length } : {}) }, config: out, categories: d.categories ?? [], ...(d.logo && isLogo(d.logo) ? { logo: d.logo } : {}), items: d.items, ...(d.groups?.length ? { groups: d.groups } : {}), ...(d.tabs?.length ? { tabs: d.tabs } : {}), ...(d.photos && Object.keys(d.photos).length ? { photos: d.photos } : {}) }, null, 1);
   return head.slice(0, -2) + ',\n "sales": [' + (d.sales.length ? '\n' + d.sales.map((x) => JSON.stringify(x)).join(',\n') + '\n' : '') + ']\n}';
 }
 
@@ -50,7 +56,7 @@ export interface BackupInfo {
 }
 export type RestoreResult = { ok: true; data: ShopData; skipped: number; info: BackupInfo } | { ok: false; reason: string };
 
-/** Reads a backup file (0.3 to 0.6). Every value is checked the same way as data loaded from this browser. */
+/** Reads a backup file (0.3 to 0.8; 0.8 files are version 2 with optional groups, tabs and photos, so 0.7 reads them too). Every value is checked the same way as data loaded from this browser. */
 export function parseBackup(text: string): RestoreResult {
   if (text.length > MAX_BACKUP_BYTES) return { ok: false, reason: t('backup.thatFileIsToo') };
   let v: unknown;
@@ -69,7 +75,16 @@ export function parseBackup(text: string): RestoreResult {
   const raw = Array.isArray(o.sales) ? o.sales : [];
   const sales = raw.filter(isSale);
   const at = typeof o.exportedAt === 'string' ? Date.parse(o.exportedAt) : NaN;
-  return { ok: true, data: { config, items, sales, categories, ...(isLogo(o.logo) ? { logo: o.logo } : {}) }, skipped: raw.length - sales.length, info: { version: o.version, app: typeof o.app === 'string' ? o.app.slice(0, 12) : '', exportedAt: Number.isFinite(at) ? at : null } };
+  const groups = sanitizeGroups(o.groups);
+  const tabs = sanitizeTabs(o.tabs);
+  const photos: Record<string, string> = {};
+  if (o.photos && typeof o.photos === 'object') {
+    for (const [k, v] of Object.entries(o.photos as Record<string, unknown>)) {
+      if (Object.keys(photos).length >= MAX_PHOTOS) break;
+      if (/^[\w-]{1,40}$/.test(k) && isPhoto(v) && items.some((i) => i.id === k)) photos[k] = v;
+    }
+  }
+  return { ok: true, data: { config, items, sales, categories, ...(isLogo(o.logo) ? { logo: o.logo } : {}), ...(groups.length ? { groups } : {}), ...(tabs.length ? { tabs } : {}), ...(Object.keys(photos).length ? { photos } : {}) }, skipped: raw.length - sales.length, info: { version: o.version, app: typeof o.app === 'string' ? o.app.slice(0, 12) : '', exportedAt: Number.isFinite(at) ? at : null } };
 }
 
 /** How far a sale has got: a restored copy only replaces the current one when it is at least as far along. */

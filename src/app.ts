@@ -7,7 +7,7 @@ import { clear, copyWithFlash, downloadText, el, makeModal, put, type Modal } fr
 import { CURRENCY_SYMBOL, FIAT_CURRENCIES, formatDogeText, formatFiat, formatScaled, groupThousands, isFiat, pressKey, tagDigits, type Currency, type FiatCurrency } from './money.js';
 import { qrSvg } from './qr.js';
 import { RATE_OLD_MS, RateFeed, type FetchFn } from './rate.js';
-import { dueKoinu, expiresAt, isOpen, saleState, startOfDay, transition, type Sale, type SaleEvent, type SaleLine } from './sale.js';
+import { dueKoinu, expiresAt, isOpen, refundKind, saleState, startOfDay, transition, type Sale, type SaleEvent, type SaleLine } from './sale.js';
 import { looksSecret } from './secrets.js';
 import { netLabel } from './servers.js';
 import { isPublicService, makePublicService, type PublicServiceTestHooks } from '../shared/public-service.js';
@@ -33,7 +33,7 @@ import type { CartLine } from './cart.js';
 import { MAX_ITEMS, type Variant } from './cart.js';
 import { fullLayout, pageAt } from './full.js';
 import { itemByCode, ScanReader } from './scan.js';
-import { itemsOfTab, moveItem, searchItems, TAB_ALL, TAB_FAV, tillTabs, type Catalogue, type Category, type Tab } from './catalogue.js';
+import { itemsOfTab, searchItems, TAB_ALL, TAB_FAV, tillTabs, type Catalogue, type Category, type Tab } from './catalogue.js';
 import { personById, managers, type Person } from './people.js';
 import { logged } from './sale.js';
 import type { PinHash } from './config.js';
@@ -46,6 +46,15 @@ import { installFirst, restoreBlock } from './ui-data.js';
 import { t } from './i18n.js';
 import { DISPLAY_CHANNEL, stepsNode, type DisplaySnapshot } from './display.js';
 import { DEFAULT_FOOTER } from './config.js';
+import { groupsOf, type OptionGroup, type OptionPick } from './options.js';
+import { applyStock, canAdd, endSoldOut, soldOutToday, tileStock, type StockRules } from './stock.js';
+import { joinLines, park, toCartLines, uniqueName, type OpenTab, type TabLine } from './tabs.js';
+import { openPark, openTabs, tabTag } from './ui-tabs.js';
+import { openChooser } from './ui-options.js';
+import { findRefundTx } from './refund.js';
+import { dragSort, keyMove } from './drag.js';
+import { reorderItem } from './catalogue.js';
+import { isOpts, optsText } from './cart.js';
 
 export interface AppDeps {
   root: HTMLElement;
@@ -124,6 +133,9 @@ const ICON = {
   shrink: '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   person: '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="8" r="4" fill="none" stroke="currentColor" stroke-width="2"/><path d="M4 21c1-4.5 4.5-6.5 8-6.5s7 2 8 6.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
   check: '<svg viewBox="0 0 52 52" aria-hidden="true" focusable="false"><circle class="c" cx="26" cy="26" r="24"/><path class="t" d="M14 27l8 8 16-17"/></svg>',
+  tabs: '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 3h12v18l-3-2-3 2-3-2-3 2V3Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M9 8h6M9 12h6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
+  grip: '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><g fill="currentColor"><circle cx="9" cy="6" r="1.7"/><circle cx="15" cy="6" r="1.7"/><circle cx="9" cy="12" r="1.7"/><circle cx="15" cy="12" r="1.7"/><circle cx="9" cy="18" r="1.7"/><circle cx="15" cy="18" r="1.7"/></g></svg>',
+  park: '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M5 4h14v16H5z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M9 4v6l3-2 3 2V4" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>',
 };
 export function icon(name: keyof typeof ICON, cls = 'sh-ic'): HTMLElement {
   const s = el('span', { class: cls, 'aria-hidden': 'true' });
@@ -147,6 +159,13 @@ export class ShopApp {
   items: QuickItem[];
   /** 0.6: the catalogue's categories, the tab and search on the till, full-screen items. */
   categories: Category[];
+  /** 0.8: option groups shared by items, item photos (by item id), open tabs, and the tab the sale on the till came from. */
+  groups: OptionGroup[];
+  photos: Map<string, string>;
+  tabs: OpenTab[];
+  cartTab = '';
+  /** A tab charged just now: put back if that sale is cancelled. */
+  private chargedTab: { saleId: string; tab: OpenTab } | null = null;
   itemTab = '';
   itemQuery = '';
   searchOpen = false;
@@ -222,7 +241,7 @@ export class ShopApp {
   private notices: HTMLElement;
   readonly hostBody: HTMLElement;
   private custHost: HTMLElement;
-  readonly modals: { settings: Modal; details: Modal; confirm: Modal; cart: Modal; receipt: Modal; pin: Modal; items: Modal; item: Modal; install: Modal; day: Modal; discount: Modal; staff: Modal; data: Modal };
+  readonly modals: { settings: Modal; details: Modal; confirm: Modal; cart: Modal; receipt: Modal; pin: Modal; items: Modal; item: Modal; install: Modal; day: Modal; discount: Modal; staff: Modal; data: Modal; tabs: Modal; refund: Modal; group: Modal };
 
   constructor(readonly deps: AppDeps) {
     this.now = deps.now ?? Date.now;
@@ -230,6 +249,10 @@ export class ShopApp {
     this.sales = deps.store.loadSales();
     this.items = deps.store.loadItems();
     this.categories = deps.store.loadCategories();
+    this.groups = deps.store.loadGroups();
+    this.photos = deps.store.loadPhotos();
+    this.tabs = deps.store.loadTabs();
+    this.cartTab = deps.store.loadUi().cartTab ?? '';
     this.servingId = deps.store.loadUi().serving ?? '';
     this.logo = deps.store.loadLogo();
     this.feed = new RateFeed(deps.fetchFn, this.now);
@@ -261,6 +284,9 @@ export class ShopApp {
       discount: makeModal('sh-discount', t('till.discount')),
       staff: makeModal('sh-staffsheet', t('staff.whoIsServing')),
       data: makeModal('sh-datasheet', t('data.title'), true),
+      tabs: makeModal('sh-tabsheet', t('tabs.title')),
+      refund: makeModal('sh-refundsheet', t('refund.title')),
+      group: makeModal('sh-groupsheet', t('opt.editGroup')),
     };
     this.app = el('div', { class: 'sh-app', id: 'sh-app' });
     this.live = el('div', { class: 'ap-offscreen', role: 'status', 'aria-live': 'polite' });
@@ -368,7 +394,7 @@ export class ShopApp {
     const unit = this.unit();
     if (this.pending) {
       snap.kind = 'tip';
-      snap.lines = this.pending.lines.map((l) => ({ n: l.name === 'Amount' ? t('till.amount2') : l.name, q: l.qty, t: moneyText(BigInt(l.unit) * BigInt(l.qty), this.pending?.currency ?? unit) }));
+      snap.lines = this.pending.lines.map((l) => ({ n: (l.name === 'Amount' ? t('till.amount2') : l.name) + (l.opts?.length ? ' · ' + optsText(l.opts) : ''), q: l.qty, t: moneyText(BigInt(l.unit) * BigInt(l.qty), this.pending?.currency ?? unit) }));
       const pt = totalsOf(this.pending.subtotal, { bp: this.cfg.taxBp, included: this.cfg.taxIncluded }, 0n, this.pending.discount);
       if (pt.discount > 0n) snap.lines.push({ n: t('till.discount'), q: 1, t: '−' + moneyText(pt.discount, this.pending.currency) });
       if (pt.tax > 0n && !pt.taxIncluded) snap.lines.push({ n: t('till.tax'), q: 1, t: moneyText(pt.tax, this.pending.currency) });
@@ -377,7 +403,7 @@ export class ShopApp {
     }
     if (this.cart.lines.length || this.entryMinor() !== null) {
       snap.kind = 'cart';
-      snap.lines = this.cart.lines.map((l) => ({ n: l.name, q: l.qty, t: moneyText(lineTotal(l), unit) }));
+      snap.lines = this.cart.lines.map((l) => ({ n: l.name + (l.opts?.length ? ' · ' + optsText(l.opts) : ''), q: l.qty, t: moneyText(lineTotal(l), unit) }));
       const m = this.entryMinor();
       if (m !== null) snap.lines.push({ n: t('till.amount2'), q: 1, t: moneyText(m, unit) });
       const tot = this.draftTotals();
@@ -471,6 +497,32 @@ export class ShopApp {
   saveCategories(c: Category[]): void {
     this.categories = c;
     if (!this.demo) this.deps.store.saveCategories(c);
+  }
+  saveGroups(g: OptionGroup[]): void {
+    this.groups = g;
+    if (!this.demo) this.deps.store.saveGroups(g);
+  }
+  saveTabs(list: OpenTab[]): void {
+    this.tabs = list;
+    if (!this.demo) this.deps.store.saveTabs(list);
+    if (!list.some((x) => x.id === this.cartTab)) this.setCartTab('');
+    this.drawTabsButton();
+  }
+  setCartTab(id: string): void {
+    this.cartTab = id;
+    if (!this.demo) this.deps.store.patchUi({ cartTab: id || undefined });
+  }
+  /** Keeps (or with '' removes) an item's photo on this device. False when it could not be kept. */
+  savePhoto(id: string, data: string): boolean {
+    if (this.demo) return false;
+    if (!this.deps.store.savePhoto(id, data)) return false;
+    if (data) this.photos.set(id, data);
+    else this.photos.delete(id);
+    return true;
+  }
+  /** 0.8: stock counts and sold out, as the settings say. */
+  stockRules(): StockRules {
+    return { on: this.cfg.stock, low: this.cfg.stockLow, oversell: this.cfg.oversell };
   }
   announce(text: string): void {
     this.live.textContent = '';
@@ -833,9 +885,10 @@ export class ShopApp {
       const next = transition(cur, ev);
       if (next === cur) return cur;
       // Each change is added to the sale's history; nothing earlier is rewritten.
-      const kind = ev.type === 'seen' ? (next.status === 'paid' ? 'paid' : 'seen') : ev.type;
-      const note = ev.type === 'refund' ? ev.note.trim().slice(0, 200) : ev.type === 'seen' ? ev.txid.slice(0, 16) : undefined;
-      return logged(next, { at: this.now(), ev: kind, ...(by && (ev.type === 'mark' || ev.type === 'cancel' || ev.type === 'refund') ? { by } : {}), ...(note ? { note } : {}) });
+      const kind = ev.type === 'seen' ? (next.status === 'paid' ? 'paid' : 'seen') : ev.type === 'refundStart' ? 'refund-start' : ev.type === 'refundState' ? 'refund-' + (ev.state === 'dropped' ? 'drop' : ev.state) : ev.type;
+      const rf = ev.type === 'refundStart' ? ev.entry : ev.type === 'refundState' ? next.refunds?.find((x) => x.id === ev.id) : undefined;
+      const note = ev.type === 'refund' ? ev.note.trim().slice(0, 200) : ev.type === 'seen' ? ev.txid.slice(0, 16) : rf ? moneyText(BigInt(rf.amount), next.currency) + (ev.type === 'refundState' && ev.txid ? ' · ' + ev.txid.slice(0, 16) : '') : undefined;
+      return logged(next, { at: this.now(), ev: kind, ...(by && (ev.type === 'mark' || ev.type === 'cancel' || ev.type === 'refund' || ev.type === 'refundStart' || ev.type === 'refundState') ? { by } : {}), ...(note ? { note } : {}) });
     };
     const inMemory = new Set(this.allSales().map((x) => x.id));
     for (const u of updates) {
@@ -856,6 +909,21 @@ export class ShopApp {
     const wasActive = this.activeSale();
     const before = new Map(this.allSales().map((x) => [x.id, x.status]));
     this.setSales(next);
+    // 0.8: a cancelled sale gives its stock back, and a tab it was charged from comes back.
+    for (const s of next) {
+      if (s.status !== 'cancelled' || before.get(s.id) === 'cancelled' || before.get(s.id) === undefined) continue;
+      if (!this.demo) {
+        const back = applyStock(this.items, s.lines ?? [], 1, this.now());
+        if (back !== this.items) this.saveItems(back);
+      }
+      if (this.chargedTab?.saleId === s.id) {
+        const tb = this.chargedTab.tab;
+        this.chargedTab = null;
+        if (!this.tabs.some((x) => x.id === tb.id)) this.saveTabs([...this.tabs, tb]);
+        this.toast(t('tabs.backOpen', { name: tb.name }));
+      }
+    }
+    if (next.some((x) => x.id === this.chargedTab?.saleId && (x.status === 'paid' || x.status === 'marked'))) this.chargedTab = null;
     // A payment found by the checks (not one marked by hand): the optional chime and a short buzz.
     if (next.some((x) => x.status === 'paid' && before.get(x.id) !== 'paid')) this.paidFeedback();
     const now = this.activeSale();
@@ -882,7 +950,7 @@ export class ShopApp {
       activeId: this.activeId,
       entry: this.entry,
       note: this.note,
-      cart: { currency: this.cart.currency, lines: this.cart.lines.map((l) => ({ key: l.key, ...(l.itemId ? { itemId: l.itemId } : {}), name: l.name, unit: l.unit.toString(), qty: l.qty })) },
+      cart: { currency: this.cart.currency, lines: this.cart.lines.map((l) => ({ key: l.key, ...(l.itemId ? { itemId: l.itemId } : {}), ...(l.ref ? { ref: l.ref } : {}), ...(l.opts?.length ? { opts: l.opts } : {}), name: l.name, unit: l.unit.toString(), qty: l.qty })) },
       pending: this.pending ? { currency: this.pending.currency, lines: this.pending.lines, subtotal: this.pending.subtotal.toString(), note: this.pending.note, ...(this.pending.discount ? { discount: discountJson(this.pending.discount) } : {}) } : null,
       ...(this.discount ? { discount: discountJson(this.discount) } : {}),
       at: this.now(),
@@ -892,7 +960,8 @@ export class ShopApp {
     const ss = this.deps.store.loadSession(this.now());
     if (!ss) return;
     const u = this.unit();
-    if (ss.cart.currency === u) this.cart = { currency: u, lines: ss.cart.lines.map((l): CartLine => ({ key: l.key, ...(l.itemId ? { itemId: l.itemId } : {}), name: l.name, unit: BigInt(l.unit), qty: l.qty })) };
+    if (ss.cart.currency === u) this.cart = { currency: u, lines: ss.cart.lines.map((l): CartLine => ({ key: l.key, ...(l.itemId ? { itemId: l.itemId } : {}), ...(typeof l.ref === 'string' && l.ref.length <= 90 ? { ref: l.ref } : {}), ...(isOpts(l.opts) && l.opts.length ? { opts: l.opts } : {}), name: l.name, unit: BigInt(l.unit), qty: l.qty })) };
+    if (!this.cart.lines.length || !this.tabs.some((x) => x.id === this.cartTab)) this.cartTab = '';
     if (ss.cart.currency === u || ss.entry === '') this.entry = ss.entry;
     this.note = ss.note.slice(0, 120);
     if (ss.cart.currency === u) this.discount = discountFrom(ss.discount);
@@ -973,6 +1042,7 @@ export class ShopApp {
     if (this.cfg.staff.on && !this.demo && this.view !== 'setup') right.append(this.servingButton());
     const inst = this.installer.kind();
     if (inst && !this.deps.store.loadUi().installHidden) right.append(el('button', { type: 'button', class: 'sh-iconbtn sh-install', id: 'sh-install', 'aria-label': t('till.installShop'), onclick: (e) => this.install(e.currentTarget as Element) }, icon('install'), el('span', { class: 'sh-lbl' }, t('till.installShop'))));
+    if (this.cfg.tabs && this.view === 'till') right.append(this.tabsButton());
     if (this.view === 'today') {
       left.prepend(el('button', { type: 'button', class: 'sh-iconbtn sh-back', id: 'sh-back', 'aria-label': t('till.backToTheTill'), onclick: () => { this.view = 'till'; this.render(); } }, icon('back'), el('span', {}, t('till.till'))));
     } else {
@@ -983,6 +1053,17 @@ export class ShopApp {
     const bar = el('header', { class: 'sh-bar' }, left, pills, right);
     window.setTimeout(() => this.updateStatus(), 0);
     return bar;
+  }
+
+  /** 0.8: "Tabs" with the number of open tabs (Tables and tabs on). */
+  tabsButton(): HTMLElement {
+    const n = this.tabs.length;
+    return el('button', { type: 'button', class: 'sh-iconbtn sh-tabsbtn' + (n ? ' has-tabs' : ''), id: 'sh-tabs', 'aria-label': n ? t('tabs.buttonN', { n }) : t('tabs.title'), onclick: (e) => openTabs(this, e.currentTarget as Element) }, icon('tabs'), el('span', { class: 'sh-lbl' }, t('tabs.title')), n ? el('span', { class: 'sh-badge', id: 'sh-tabs-n', 'aria-hidden': 'true' }, String(n)) : null);
+  }
+  drawTabsButton(): void {
+    for (const b of Array.from(document.querySelectorAll('#sh-tabs'))) b.replaceWith(this.tabsButton());
+    const f = document.getElementById('sh-fulltabs');
+    if (f) this.updateFullBar();
   }
 
   /** "Who is serving?": the name of the person at the till; a tap switches. */
@@ -1372,7 +1453,7 @@ export class ShopApp {
     if (!this.editItems && sellable.length === 0) {
       note.id = 'sh-items-empty';
       note.textContent = this.items.length > 0 ? t('till.yourItemsArePriced', { unit }) : t('till.noItemsYetAdd');
-    } else if (this.editItems) note.textContent = t('till.tapAnItemTo');
+    } else if (this.editItems) note.textContent = t('drag.editHelp');
     else if (!dense) {
       note.className = 'sh-items-empty is-tip';
       note.textContent = t('till.tipPressAndHold');
@@ -1408,48 +1489,17 @@ export class ShopApp {
       nodes.push(el('button', { type: 'button', class: 'sh-item sh-additem', id: 'sh-item-add', disabled: isFull, onclick: guarded((o) => openItemSheet(this, null, o)) }, el('span', { class: 'sh-additem-plus', 'aria-hidden': 'true' }, '+'), el('span', { class: 'sh-item-n' }, isFull ? t('cat.catalogueFull', { n: MAX_ITEMS }) : t('till.addItem'))));
     }
     if (query && items.length === 0) nodes.push(el('p', { class: 'sh-items-empty sh-nohits', id: 'sh-item-nohits' }, t('cat.noItemsMatch', { q: query })));
-    const catOf = new Map(this.categories.map((c) => [c.id, c]));
-    items.forEach((it) => {
-      const n = this.qtyInCart(it.id);
-      const other = it.currency !== this.unit();
-      const colour = it.colour || (it.category ? catOf.get(it.category)?.colour ?? '' : '');
-      const tile = el(
-        'button',
-        {
-          type: 'button',
-          class: 'sh-item' + (colour ? ' c-' + colour : '') + (other ? ' is-other' : '') + (it.hidden ? ' is-hidden' : ''),
-          'data-item': it.id,
-          'aria-label': this.editItems ? t('till.edit', { name: it.name, amount: this.priceText(it) }) : this.tileLabel(it, n),
-          onclick: (e: Event) => (this.editItems ? openItemSheet(this, it, e.currentTarget as Element) : this.tapItem(it, e.currentTarget as Element)),
-        },
-        el('span', { class: 'sh-item-n' }, it.name),
-        el('span', { class: 'sh-item-p' }, this.priceText(it), it.hidden && this.editItems ? el('small', { class: 'sh-item-flag' }, ' · ' + t('cat.hidden')) : null),
-        it.favourite && this.editItems ? el('span', { class: 'sh-item-fav', 'aria-hidden': 'true' }, '★') : null,
-        n && !this.editItems ? el('span', { class: 'sh-item-q', 'aria-hidden': 'true' }, String(n)) : null,
-        this.editItems ? el('span', { class: 'sh-item-pen', 'aria-hidden': 'true' }, '✎') : null,
-      );
-      if (!this.editItems) longPress(tile, () => this.guard(t('till.enterTheStaffPin4'), () => openItemSheet(this, it, tile), tile));
-      if (this.editItems) {
-        const idx = this.items.findIndex((x) => x.id === it.id);
-        const move = (d: -1 | 1) => {
-          this.saveItems(moveItem(this.items, it.id, d));
-          this.renderPad();
-          this.announce(d < 0 ? t('cat.movedEarlier', { name: it.name }) : t('cat.movedLater', { name: it.name }));
-          (this.tillEls?.pad.querySelector(`[data-move="${it.id}:${d}"]`) as HTMLElement | null)?.focus({ preventScroll: true });
-        };
-        nodes.push(el(
-          'div',
-          { class: 'sh-item-wrap' },
-          tile,
-          el(
-            'span',
-            { class: 'sh-item-move' },
-            el('button', { type: 'button', class: 'sh-item-mv', 'data-move': `${it.id}:-1`, 'aria-label': t('till.moveEarlier', { name: it.name }), disabled: idx === 0, onclick: () => move(-1) }, '‹'),
-            el('button', { type: 'button', class: 'sh-item-mv', 'data-move': `${it.id}:1`, 'aria-label': t('till.moveLater', { name: it.name }), disabled: idx === this.items.length - 1, onclick: () => move(1) }, '›'),
-          ),
-        ));
-      } else nodes.push(tile);
-    });
+    items.forEach((it) => nodes.push(this.tile(it)));
+    if (this.editItems) {
+      // 0.8: drag a tile by its grip to reorder (touch, pen, mouse); the grip also moves it with the arrow keys.
+      dragSort({ container: grid, items: '.sh-item-wrap', handle: '.sh-item-grip', onDrop: (from, to) => {
+        const it = this.items[from];
+        if (!it) return;
+        this.saveItems(reorderItem(this.items, it.id, to));
+        this.renderPad();
+        this.announce(t('drag.moved', { name: it.name, n: to + 1, of: this.items.length }));
+      } });
+    }
     if (full) {
       // Full screen: the tiles go into pages sized to the screen (layoutFull, after the grid is on the page).
       const key = this.itemTab + '|' + query;
@@ -1464,6 +1514,55 @@ export class ShopApp {
       this.fullNodes = [];
       grid.append(...nodes);
     }
+  }
+
+  /** One item tile (Edit mode: with its grip for reordering). 0.8: photo, sold out, a few left. */
+  tile(it: QuickItem): HTMLElement {
+    const n = this.qtyInCart(it.id);
+    const other = it.currency !== this.unit();
+    const cat = it.category ? this.categories.find((c) => c.id === it.category) : undefined;
+    const colour = it.colour || cat?.colour || '';
+    const st = tileStock(it, this.now(), this.stockRules());
+    const photo = this.photos.get(it.id);
+    // The tile says "Sold out" (short, never covers the name); its label for screen readers says "today".
+    const stockText = st.kind === 'out' ? t('stock.soldOut') : st.kind === 'low' ? t('stock.left', { n: st.left }) : '';
+    const stockSay = st.kind === 'out' && st.label === 'today' ? t('stock.soldOutToday') : stockText;
+    const tile = el(
+      'button',
+      {
+        type: 'button',
+        class: 'sh-item' + (colour ? ' c-' + colour : '') + (other ? ' is-other' : '') + (it.hidden ? ' is-hidden' : '') + (photo ? ' has-photo' : '') + (st.kind === 'out' ? ' is-out' : st.kind === 'low' ? ' is-low' : ''),
+        'data-item': it.id,
+        'aria-label': this.editItems ? t('till.edit', { name: it.name, amount: this.priceText(it) }) + (stockSay ? ', ' + stockSay : '') : this.tileLabel(it, n) + (stockSay ? ', ' + stockSay : ''),
+        ...(st.kind === 'out' && !this.editItems ? { 'aria-disabled': 'true' } : {}),
+        onclick: (e: Event) => (this.editItems ? openItemSheet(this, it, e.currentTarget as Element) : this.tapItem(it, e.currentTarget as Element)),
+      },
+      photo ? el('img', { class: 'sh-item-img', src: photo, alt: '', loading: 'lazy', decoding: 'async', draggable: 'false' }) : null,
+      el('span', { class: 'sh-item-n' }, it.name),
+      el('span', { class: 'sh-item-p' }, this.priceText(it), it.hidden && this.editItems ? el('small', { class: 'sh-item-flag' }, ' · ' + t('cat.hidden')) : null),
+      stockText ? el('span', { class: 'sh-item-stock', 'aria-hidden': 'true' }, stockText) : null,
+      it.favourite && this.editItems ? el('span', { class: 'sh-item-fav', 'aria-hidden': 'true' }, '★') : null,
+      n && !this.editItems ? el('span', { class: 'sh-item-q', 'aria-hidden': 'true' }, String(n)) : null,
+      this.editItems ? el('span', { class: 'sh-item-pen', 'aria-hidden': 'true' }, '✎') : null,
+    );
+    if (!this.editItems) {
+      longPress(tile, () => this.guard(t('till.enterTheStaffPin4'), () => openItemSheet(this, it, tile), tile));
+      return tile;
+    }
+    const grip = el('button', { type: 'button', class: 'sh-item-grip', 'data-grip': it.id, 'aria-label': t('drag.handle', { name: it.name }), 'aria-describedby': 'sh-items-note' }, icon('grip', 'sh-gripic'));
+    grip.addEventListener('keydown', (e) => {
+      const d = keyMove(e);
+      if (!d) return;
+      e.preventDefault();
+      const i = this.items.findIndex((x) => x.id === it.id);
+      const to = d === 'start' ? 0 : d === 'end' ? this.items.length - 1 : i + d;
+      if (to < 0 || to >= this.items.length || to === i) return;
+      this.saveItems(reorderItem(this.items, it.id, to));
+      this.renderPad();
+      this.announce(t('drag.moved', { name: it.name, n: to + 1, of: this.items.length }));
+      this.tillEls?.pad.querySelector<HTMLElement>(`[data-grip="${it.id}"]`)?.focus({ preventScroll: true });
+    });
+    return el('div', { class: 'sh-item-wrap' }, tile, grip);
   }
 
   /** Full screen tiles: what is drawn, the page shown, and the layout it was drawn for. */
@@ -1632,8 +1731,13 @@ export class ShopApp {
     if (last && repeatCart(last.lines, last.currency, this.items, unit)) {
       strip.append(el('li', { class: 'sh-fchip' }, el('button', { type: 'button', class: 'sh-fchip-t sh-fchip-repeat', id: 'sh-full-repeat', 'aria-label': t('till.repeatTheLastSale'), onclick: () => this.repeatSale(last) }, t('full.repeat', { amount: this.amountText(last) }))));
     } else if (!this.cart.lines.length) strip.append(el('li', { class: 'sh-fstrip-empty' }, t('full.tapToAdd')));
+    // 0.8: Tables and tabs on: Park (a sale on the till) or the open tabs, in the bar as well.
+    const tabBtn = !this.cfg.tabs || busy ? null : this.cart.lines.length
+      ? el('button', { type: 'button', class: 'sh-btn sh-fullbar-tabs', id: 'sh-fulltabs', onclick: (e) => openPark(this, e.currentTarget as Element) }, icon('park'), el('span', { class: 'sh-ibtn-l' }, t('tabs.park')))
+      : el('button', { type: 'button', class: 'sh-btn sh-fullbar-tabs', id: 'sh-fulltabs', 'aria-label': this.tabs.length ? t('tabs.buttonN', { n: this.tabs.length }) : t('tabs.title'), onclick: (e) => openTabs(this, e.currentTarget as Element) }, icon('tabs'), el('span', { class: 'sh-ibtn-l' }, t('tabs.title')), this.tabs.length ? el('span', { class: 'sh-badge', 'aria-hidden': 'true' }, String(this.tabs.length)) : null);
     bar.append(
-      el('button', { type: 'button', class: 'sh-btn sh-fullbar-cart', id: 'sh-fullbar-cart', disabled: n === 0, 'aria-label': n ? t('till.currentSaleItemsShow', { n }) : t('cat.noItemsYet'), onclick: (e) => this.openCartSheet(e.currentTarget as Element) }, el('b', { id: 'sh-fullbar-n' }, n ? t('cat.itemCount', { n }) : t('cat.noItemsYet'))),
+      ...(tabBtn ? [tabBtn] : []),
+      el('button', { type: 'button', class: 'sh-btn sh-fullbar-cart', id: 'sh-fullbar-cart', disabled: n === 0, hidden: n === 0, 'aria-label': n ? t('till.currentSaleItemsShow', { n }) : t('cat.noItemsYet'), onclick: (e) => this.openCartSheet(e.currentTarget as Element) }, el('b', { id: 'sh-fullbar-n' }, n ? t('cat.itemCount', { n }) : t('cat.noItemsYet'))),
       strip,
       el('span', { class: 'sh-fullbar-total', id: 'sh-fullbar-total' }, moneyText(tot.total, unit)),
       el('button', { type: 'button', class: 'sh-charge sh-fullbar-charge', id: 'sh-fullbar-charge', disabled: tot.total <= 0n || busy, onclick: () => this.charge() }, tot.total > 0n ? t('till.charge2', { amount: moneyText(tot.total, unit) }) : t('till.charge')),
@@ -1726,10 +1830,16 @@ export class ShopApp {
     this.entry = '';
     this.updateTill();
   }
-  tapItem(it: QuickItem, opener?: Element | null, variant?: Variant, price?: bigint): void {
+  tapItem(it: QuickItem, opener?: Element | null, variant?: Variant, price?: bigint, picks?: OptionPick[]): void {
     if (this.activeSale() || this.pending) return;
+    // 0.8: sold out today: grey tile, not added (press and hold to change it).
+    if (soldOutToday(it, this.now())) return this.toast(t('stock.isSoldOut', { name: it.name }));
+    const groups = it.askPrice ? [] : groupsOf(it, this.groups);
+    if (groups.length && picks === undefined) return openChooser(this, it, opener ?? null, variant);
     if (it.variants?.length && !variant) return openVariantSheet(this, it, opener ?? null);
     if (it.askPrice && price === undefined) return openAskPrice(this, it, opener ?? null);
+    const chk = canAdd(it, variant, this.cart.lines, this.now(), this.stockRules());
+    if (!chk.ok) return this.toast(chk.why === 'none' || chk.why === 'soldout' ? t('stock.noneLeft', { name: it.name }) : t('stock.onlyLeft', { name: it.name, n: chk.left }));
     if (this.cart.lines.length === 0) void this.refreshRate();
     this.ensureCartUnit();
     if (this.entry) this.addEntry();
@@ -1737,17 +1847,35 @@ export class ShopApp {
       if (price <= 0n) return;
       this.cart = addCustom(this.cart, price, it.name);
       const last = this.cart.lines[this.cart.lines.length - 1];
-      if (last) this.cart = { ...this.cart, lines: this.cart.lines.map((l) => (l === last ? { ...l, itemId: it.id + ':' + l.key } : l)) };
-    } else this.cart = addItem(this.cart, it, variant);
+      if (last) this.cart = { ...this.cart, lines: this.cart.lines.map((l) => (l === last ? { ...l, itemId: it.id + ':' + l.key, ref: it.id } : l)) };
+    } else this.cart = addItem(this.cart, it, variant, picks ?? []);
     this.updateTill();
     this.updateBadges();
     const btn = this.tillEls?.pad.querySelector<HTMLElement>(`[data-item="${it.id}"]`);
     btn?.focus({ preventScroll: true });
-    this.announce(t('till.added', { name: variant ? it.name + ' (' + variant.name + ')' : it.name }));
+    const name = (variant ? it.name + ' (' + variant.name + ')' : it.name) + (picks?.length ? ', ' + optsText(picks) : '');
+    this.announce(chk.left !== undefined && chk.left <= this.cfg.stockLow ? t('stock.addedLeft', { name, n: Math.max(0, chk.left) }) : t('till.added', { name }));
+  }
+  /** The catalogue item (and size) a cart or sale line came from, by its ref. */
+  itemOfRef(ref: string | undefined): { it: QuickItem; v?: Variant } | null {
+    if (!ref) return null;
+    const [id, vid] = ref.split(':');
+    const it = this.items.find((x) => x.id === id);
+    if (!it) return null;
+    const v = vid ? it.variants?.find((x) => x.id === vid) : undefined;
+    return v ? { it, v } : { it };
   }
   setLineQty(key: string, qty: number): void {
     const was = this.cart;
     const line = was.lines.find((l) => l.key === key);
+    // 0.8: one more is checked against the stock count like a tap on the tile.
+    if (line && qty > line.qty) {
+      const src = this.itemOfRef(line.ref);
+      if (src) {
+        const chk = canAdd(src.it, src.v, was.lines, this.now(), this.stockRules());
+        if (!chk.ok) return this.toast(chk.why === 'none' || chk.why === 'soldout' ? t('stock.noneLeft', { name: src.it.name }) : t('stock.onlyLeft', { name: src.it.name, n: chk.left }));
+      }
+    }
     if (line && qty <= 0) {
       this.undoable(t('undo.removed', { name: line.name }), () => {
         if (this.activeSale() || this.pending) return;
@@ -1808,6 +1936,115 @@ export class ShopApp {
     } });
   }
 
+  /* ---------- 0.8: tabs ---------- */
+
+  /** The sale on the till before tax and discount (what a tab is worth). */
+  cartTotal(): bigint {
+    return subtotalOf(this.cart.lines);
+  }
+  /**
+   * Parks the sale on the till under `name` (a tab). The sale it came from is updated; a name an open tab has
+   * already (another round for Table 4) adds to that tab. The till is then free for the next customer.
+   */
+  parkCart(name: string, quiet = false): void {
+    if (!this.cart.lines.length || this.activeSale() || this.pending) return;
+    const now = this.now();
+    const same = this.tabs.find((x) => x.name.toLowerCase() === name.trim().toLowerCase() && x.id !== this.cartTab && x.currency === this.cart.currency);
+    let list: OpenTab[];
+    if (same) {
+      const mine: TabLine[] = park([], { name, currency: this.cart.currency, lines: this.cart.lines, note: '', now })[0]?.lines ?? [];
+      list = this.tabs.filter((x) => x.id !== this.cartTab).map((x) => (x.id === same.id ? { ...x, lines: joinLines(x.lines, mine), updatedAt: now } : x));
+    } else list = park(this.tabs, { ...(this.cartTab ? { id: this.cartTab } : {}), name, currency: this.cart.currency, lines: this.cart.lines, note: this.note, ...(this.serving() ? { staff: this.serving()?.name } : {}), now });
+    if (list.length === this.tabs.length && !this.cartTab && !same) return this.toast(t('tabs.full'));
+    this.saveTabs(list);
+    this.setCartTab('');
+    this.cart = emptyCart(this.unit());
+    this.entry = '';
+    this.note = '';
+    this.discount = null;
+    this.updateTill();
+    this.renderPad();
+    if (!quiet) this.toast(same ? t('tabs.addedTo', { name: same.name }) : t('tabs.parked', { name }));
+  }
+  /** A name for the sale on the till when it has to be parked by itself (its tab's, or "Sale 14:05"). */
+  private autoParkName(): string {
+    return this.tabs.find((x) => x.id === this.cartTab)?.name ?? uniqueName(this.tabs, t('tabs.saleAt', { time: hhmm(this.now()) }));
+  }
+  /** Brings a tab back to the till; the sale on the till (if any) is parked first, so nothing is lost. */
+  openTab(id: string): void {
+    if (this.activeSale() || this.pending) return this.toast(t('tabs.finishFirst'));
+    const tab = this.tabs.find((x) => x.id === id);
+    if (!tab || tab.id === this.cartTab) return;
+    if (tab.currency !== this.unit()) return this.toast(t('tabs.otherUnit', { unit: tab.currency }));
+    if (this.cart.lines.length) {
+      const n = this.autoParkName();
+      this.parkCart(n, true);
+      this.toast(t('tabs.parkedFirst', { name: n }));
+    }
+    this.view = 'till';
+    if (!this.tillEls) this.render();
+    this.cart = { currency: tab.currency, lines: toCartLines(tab.lines) };
+    this.entry = '';
+    this.note = tab.note;
+    this.setCartTab(tab.id);
+    this.updateTill();
+    this.renderPad();
+    this.announce(t('tabs.opened', { name: tab.name }));
+  }
+  /** Split by items: these lines of a tab go on the till to be paid now; the rest stays on the tab. */
+  payPart(tab: OpenTab, pay: TabLine[], rest: OpenTab[]): void {
+    if (this.activeSale() || this.pending) return this.toast(t('tabs.finishFirst'));
+    if (this.cart.lines.length) {
+      const n = this.autoParkName();
+      this.parkCart(n, true);
+      this.toast(t('tabs.parkedFirst', { name: n }));
+    }
+    this.saveTabs(rest);
+    this.cart = { currency: tab.currency, lines: toCartLines(pay) };
+    this.entry = '';
+    this.note = t('tabs.partOf', { name: tab.name });
+    this.setCartTab('');
+    this.updateTill();
+    this.renderPad();
+    this.tillEls?.charge.focus({ preventScroll: true });
+  }
+
+  /* ---------- 0.8: refunds ---------- */
+
+  /** Whether the till can look on the chain for a refund (payments are checked and it is online). */
+  canCheckRefunds(): boolean {
+    return !this.demo && !!this.serverUrl() && this.online();
+  }
+  /** Looks once for the refund's payment to the customer's address: 'seen', 'none', or why it could not look. */
+  async checkRefund(saleId: string, refundId: string): Promise<string> {
+    const s = this.saleById(saleId);
+    const e = s?.refunds?.find((x) => x.id === refundId);
+    const url = this.serverUrl();
+    if (!s || !e || !url) return t('refund.cannotCheck');
+    try {
+      const src = this.makeSourceFor(url, 10_000);
+      const txs = await src.getAddressTransactions(e.to, { limit: 25 });
+      if (this.usesFree()) this.ledger.record(1, this.now());
+      const tx = findRefundTx(e, txs);
+      if (!tx) return 'none';
+      this.applyUpdates([{ saleId, event: { type: 'refundState', id: refundId, state: 'seen', at: this.now(), txid: tx.txid } }]);
+      return 'seen';
+    } catch (err) {
+      return t('refund.checkFailed', { why: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  /** Close the day: "Sold out today" ends for every item at once. */
+  endSoldOut(): number {
+    const n = this.items.filter((i) => soldOutToday(i, this.now())).length;
+    const next = endSoldOut(this.items);
+    if (next !== this.items) {
+      this.saveItems(next);
+      this.afterItems();
+    }
+    return n;
+  }
+
   /** Starts a new cart with the lines of an earlier sale. */
   repeatSale(s: Sale): void {
     if (this.activeSale() || this.pending) return;
@@ -1839,14 +2076,18 @@ export class ShopApp {
   /** Empties the sale being built. `undo`: offer "Sale cleared · Undo" for a few seconds (0.7). */
   clearSale(undo = true): void {
     const before = { cart: this.cart, entry: this.entry, note: this.note, discount: this.discount };
+    const tab = this.cartTab;
     if (undo && (before.cart.lines.length || before.entry)) {
-      this.undoable(t('undo.saleCleared'), () => {
+      // A sale from a tab: the tab stays open (only the till is cleared).
+      this.undoable(tab ? t('tabs.stillOpen') : t('undo.saleCleared'), () => {
         if (this.activeSale() || this.pending || this.cart.lines.length) return;
         Object.assign(this, before);
+        if (tab && this.tabs.some((x) => x.id === tab)) this.setCartTab(tab);
         this.updateTill();
         this.updateBadges();
       });
     }
+    if (tab) this.setCartTab('');
     this.cart = emptyCart(this.unit());
     this.entry = '';
     this.note = '';
@@ -1857,7 +2098,7 @@ export class ShopApp {
 
   /** Lines of the cart plus what is typed (not yet added). */
   private draftLines(): { lines: SaleLine[]; subtotal: bigint } {
-    const lines: SaleLine[] = this.cart.lines.map((l) => ({ name: l.name, qty: l.qty, unit: l.unit.toString() }));
+    const lines: SaleLine[] = this.cart.lines.map((l) => ({ name: l.name, qty: l.qty, unit: l.unit.toString(), ...(l.ref ? { ref: l.ref } : {}), ...(l.opts?.length ? { opts: l.opts } : {}) }));
     const m = this.entryMinor();
     if (m !== null) lines.push({ name: 'Amount', qty: 1, unit: m.toString() });
     return { lines, subtotal: subtotalOf(lines.map((l) => ({ unit: BigInt(l.unit), qty: l.qty }))) };
@@ -2014,8 +2255,14 @@ export class ShopApp {
     const unit = this.cart.currency;
     const box = el('div', { class: 'sh-cart' });
     if (where === 'side') {
-      box.append(el('div', { class: 'sh-cart-head' }, el('h2', { class: 'sh-eyebrow' }, t('till.currentSale')), el('button', { type: 'button', class: 'ap-textbtn', id: 'sh-clear-sale', onclick: () => this.clearSale() }, t('till.clear'))));
+      const head = el('div', { class: 'sh-cart-head' }, el('h2', { class: 'sh-eyebrow' }, t('till.currentSale')));
+      // 0.8: park the sale on a tab (Tables and tabs on).
+      if (this.cfg.tabs && this.cart.lines.length) head.append(el('button', { type: 'button', class: 'sh-btn sh-parkbtn', id: 'sh-park', onclick: (e) => openPark(this, e.currentTarget as Element) }, icon('park'), this.cartTab ? t('tabs.update') : t('tabs.park')));
+      head.append(el('button', { type: 'button', class: 'ap-textbtn', id: 'sh-clear-sale', onclick: () => this.clearSale() }, t('till.clear')));
+      box.append(head);
     }
+    const tag = tabTag(this);
+    if (tag) box.append(tag);
     const ul = el('ul', { class: 'sh-lines', 'aria-label': t('till.itemsInThisSale') });
     for (const l of this.cart.lines) {
       const minus = el('button', { type: 'button', class: 'sh-step', 'aria-label': t('till.oneLess', { name: l.name }), onclick: () => this.setLineQty(l.key, l.qty - 1) }, '−');
@@ -2024,7 +2271,7 @@ export class ShopApp {
         el(
           'li',
           { class: 'sh-line' },
-          el('span', { class: 'sh-line-n' }, el('b', {}, l.name), el('small', {}, l.qty > 1 ? `${l.qty} × ${moneyText(l.unit, unit)}` : moneyText(l.unit, unit))),
+          el('span', { class: 'sh-line-n' }, el('b', {}, l.name), l.opts?.length ? el('span', { class: 'sh-line-o' }, optsText(l.opts)) : null, el('small', {}, l.qty > 1 ? `${l.qty} × ${moneyText(l.unit, unit)}` : moneyText(l.unit, unit))),
           el('span', { class: 'sh-qty', role: 'group', 'aria-label': t('till.quantityOf', { name: l.name }) }, minus, el('span', { class: 'sh-qty-n', 'aria-live': 'polite' }, String(l.qty)), plus),
           el('span', { class: 'sh-line-t' }, moneyText(lineTotal(l), unit)),
         ),
@@ -2060,10 +2307,9 @@ export class ShopApp {
     clear(m.body);
     clear(m.foot);
     m.body.append(this.cartView('sheet'));
-    m.foot.append(
-      el('button', { type: 'button', class: 'u-btn alt sm', onclick: () => { this.clearSale(); m.close(); } }, t('till.clearSale')),
-      el('button', { type: 'button', class: 'u-btn sm', onclick: () => m.close() }, t('till.done')),
-    );
+    m.foot.append(el('button', { type: 'button', class: 'u-btn alt sm', onclick: () => { this.clearSale(); m.close(); } }, t('till.clearSale')));
+    if (this.cfg.tabs && this.cart.lines.length) m.foot.append(el('button', { type: 'button', class: 'u-btn alt sm', id: 'sh-park-sheet', onclick: () => { m.close(); openPark(this, opener); } }, this.cartTab ? t('tabs.update') : t('tabs.park')));
+    m.foot.append(el('button', { type: 'button', class: 'u-btn sm', onclick: () => m.close() }, t('till.done')));
     m.open(opener);
   }
 
@@ -2078,6 +2324,12 @@ export class ShopApp {
       const ul = el('ul', { class: 'sh-mini' });
       for (const s of recent) ul.append(el('li', {}, el('button', { type: 'button', class: 'sh-row', onclick: (e) => openDetails(this, s.id, e.currentTarget as Element) }, ...this.rowContent(s))));
       card.append(ul, el('p', { class: 'sh-more' }, el('button', { type: 'button', class: 'ap-textbtn', onclick: () => { this.view = 'today'; this.todayDay = startOfDay(this.now()); this.render(); } }, t('till.allOfToday'))));
+    } else if (!r.count) {
+      // 0.8: a friendly empty state instead of "$0.00 · 0 sales" and a paragraph.
+      clear(card);
+      card.classList.add('is-empty');
+      // The total stays for screen readers (and scripts that read it): $0.00.
+      card.append(el('h2', { class: 'sh-eyebrow' }, t('till.today')), el('p', { class: 'ap-offscreen', id: 'sh-today-total' }, big), el('div', { class: 'sh-emptyday', id: 'sh-today-empty' }, icon('today', 'sh-emptyday-ic'), el('b', {}, t('till.noSalesYet')), el('p', { class: 'sh-sub' }, this.tillItems().length ? t('till.firstSaleHint') : t('till.typeAnAmountAnd'))));
     } else card.append(el('p', { class: 'sh-sub sh-empty' }, this.tillItems().length ? t('till.tapItemsOrType') : t('till.typeAnAmountAnd')));
     return card;
   }
@@ -2085,12 +2337,16 @@ export class ShopApp {
   rowContent(s: Sale, withDate = false): Node[] {
     const main = isFiat(s.currency) && s.fiatMinor !== undefined ? formatFiat(BigInt(s.fiatMinor), s.currency) : formatDogeText(BigInt(s.koinu)) + ' DOGE';
     const what = s.lines && s.lines.length ? s.lines.map((l) => (l.qty > 1 ? `${l.qty} ${l.name}` : l.name)).join(', ') : '';
-    const sub = [isFiat(s.currency) ? formatDogeText(BigInt(s.koinu)) + ' DOGE' : '', what, s.note, s.staff ?? ''].filter(Boolean).join(' · ');
+    const sub = [isFiat(s.currency) ? formatDogeText(BigInt(s.koinu)) + ' DOGE' : '', s.tab ?? '', what, s.note, s.staff ?? ''].filter(Boolean).join(' · ');
     const st = saleState(s);
+    // 0.8: refunded in full or in part from the shop's wallet; a refund still to be paid.
+    const rk = refundKind(s);
+    const open = s.refunds?.some((r) => r.state === 'open');
+    const chip = s.refund || rk === 'full' ? ['refunded', t('till.refunded')] : rk === 'part' ? ['refunded', t('refund.partRefunded')] : open ? ['underpaid', t('refund.stateOpen')] : [st.kind, st.label];
     return [
       el('span', { class: 'sh-row-time' }, withDate ? fmtShortDate(s.createdAt) + ' ' + hhmm(s.createdAt) : hhmm(s.createdAt)),
       el('span', { class: 'sh-row-main' }, el('b', {}, main), sub ? el('small', {}, sub) : null),
-      el('span', { class: 'sh-status-chip is-' + (s.refund ? 'refunded' : st.kind) }, s.refund ? t('till.refunded') : st.label),
+      el('span', { class: 'sh-status-chip is-' + chip[0] }, chip[1] as string),
     ];
   }
 
@@ -2128,7 +2384,7 @@ export class ShopApp {
     const c = s.currency;
     const box = el('div', { class: 'sh-sumbox' }, el('h2', { class: 'sh-eyebrow' }, t('till.thisSale')));
     const ul = el('ul', { class: 'sh-lines' });
-    for (const l of s.lines ?? []) ul.append(el('li', { class: 'sh-line is-ro' }, el('span', { class: 'sh-line-n' }, el('b', {}, l.name), el('small', {}, l.qty > 1 ? `${l.qty} × ${moneyText(BigInt(l.unit), c)}` : moneyText(BigInt(l.unit), c))), el('span', { class: 'sh-line-t' }, moneyText(BigInt(l.unit) * BigInt(l.qty), c))));
+    for (const l of s.lines ?? []) ul.append(el('li', { class: 'sh-line is-ro' }, el('span', { class: 'sh-line-n' }, el('b', {}, l.name), l.opts?.length ? el('span', { class: 'sh-line-o' }, optsText(l.opts)) : null, el('small', {}, l.qty > 1 ? `${l.qty} × ${moneyText(BigInt(l.unit), c)}` : moneyText(BigInt(l.unit), c))), el('span', { class: 'sh-line-t' }, moneyText(BigInt(l.unit) * BigInt(l.qty), c))));
     if (ul.childNodes.length) box.append(ul);
     const rows = el('dl', { class: 'sh-sums' });
     const row = (k: string, v: string, cls = '') => rows.append(el('div', { class: 'sh-sum' + cls }, el('dt', {}, k), el('dd', {}, v)));
@@ -2347,7 +2603,20 @@ export class ShopApp {
     const who = this.serving();
     let sale: Sale = this.demo ? { ...res.sale, needConfirmations: 1 } : res.sale;
     if (who) sale = { ...sale, staff: who.name };
+    // 0.8: the sale came from a tab: the tab is closed now (and comes back if this sale is cancelled).
+    const tab = this.tabs.find((x) => x.id === this.cartTab);
+    if (tab) {
+      sale = { ...sale, tab: tab.name };
+      this.chargedTab = { saleId: sale.id, tab };
+      this.saveTabs(this.tabs.filter((x) => x.id !== tab.id));
+    }
+    this.setCartTab('');
     this.setSales([...this.allSales(), sale]);
+    // 0.8: stock counts go down by what was sold.
+    if (!this.demo) {
+      const next = applyStock(this.items, p.lines, -1, this.now());
+      if (next !== this.items) this.saveItems(next);
+    }
     this.activeId = sale.id;
     this.entry = '';
     this.note = '';

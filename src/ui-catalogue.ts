@@ -7,7 +7,10 @@
 import type { ShopApp } from './app.js';
 import { clear, el } from './dom.js';
 import { t } from './i18n.js';
-import { changePrices, catalogueToCsv, CSV_COLUMNS, duplicateItem, importCsv, MAX_CATEGORIES, moveItem, parsePercentChange, searchItems, type Category, type ImportPlan } from './catalogue.js';
+import { changePrices, catalogueToCsv, CSV_COLUMNS, duplicateItem, importCsv, MAX_CATEGORIES, parsePercentChange, reorderItem, reorderList, searchItems, type Category, type ImportPlan } from './catalogue.js';
+import { dragSort, keyMove } from './drag.js';
+import { groupsSection } from './ui-options.js';
+import { setSoldOut, soldOutToday } from './stock.js';
 import { cleanName, ITEM_COLOURS, newKey, type ItemColour, type QuickItem } from './cart.js';
 import { openItemSheet, COLOUR_NAME } from './ui-items.js';
 
@@ -63,7 +66,17 @@ export function renderCatalogue(app: ShopApp): void {
       addCat();
     }
   });
-  const catBox = el('section', { class: 'sh-catbox', 'aria-labelledby': 'sh-cat-cats' }, el('h2', { class: 'sh-eyebrow', id: 'sh-cat-cats' }, t('cat.categories')), chips, el('div', { class: 'u-row ap-nowrap sh-cat-addrow' }, newCat, el('button', { type: 'button', class: 'u-btn alt sm', id: 'sh-cat-add', disabled: cats.length >= MAX_CATEGORIES, onclick: addCat }, t('cat.addCategory'))));
+  // 0.8: press and hold a category, then drag it to change the order of the tabs on the till.
+  if (cats.length > 1) {
+    for (const b of Array.from(chips.querySelectorAll<HTMLElement>('[data-cat]'))) if (cats.some((c) => c.id === b.dataset.cat)) b.classList.add('is-sortable');
+    dragSort({ container: chips, items: '.sh-catchip.is-sortable', onDrop: (from, to) => {
+      const c = cats[from];
+      app.saveCategories(reorderList(cats, from, to));
+      if (c) app.announce(t('drag.moved', { name: c.name, n: to + 1, of: cats.length }));
+      redraw();
+    } });
+  }
+  const catBox = el('section', { class: 'sh-catbox', 'aria-labelledby': 'sh-cat-cats' }, el('h2', { class: 'sh-eyebrow', id: 'sh-cat-cats' }, t('cat.categories')), cats.length > 1 ? el('p', { class: 'u-help sh-drag-hint' }, t('drag.catHint')) : null, chips, el('div', { class: 'u-row ap-nowrap sh-cat-addrow' }, newCat, el('button', { type: 'button', class: 'u-btn alt sm', id: 'sh-cat-add', disabled: cats.length >= MAX_CATEGORIES, onclick: addCat }, t('cat.addCategory'))));
   const cur = cats.find((c) => c.id === filter);
   if (cur) catBox.append(categoryEditor(app, cur, redraw));
 
@@ -87,25 +100,42 @@ export function renderCatalogue(app: ShopApp): void {
       redraw();
     });
     const k = list.indexOf(it);
-    const mv = (d: -1 | 1) => {
-      app.saveItems(moveItem(app.items, it.id, d, list));
+    const flags = [it.favourite ? '★' : '', it.hidden ? t('cat.hidden') : '', it.askPrice ? t('cat.askPrice') : '', it.variants?.length ? t('cat.nSizes', { n: it.variants.length }) : '', soldOutToday(it, app.now()) ? t('stock.soldOutToday') : '', app.cfg.stock && it.stock !== undefined ? t('stock.inStockN', { n: it.stock }) : '', it.groups?.length ? t('opt.nGroups', { n: it.groups.length }) : ''].filter(Boolean).join(' · ');
+    const grip = el('button', { type: 'button', class: 'sh-grip', 'data-catgrip': it.id, disabled: !!query.trim(), 'aria-label': t('drag.handle', { name: it.name }) });
+    grip.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><g fill="currentColor"><circle cx="9" cy="6" r="1.7"/><circle cx="15" cy="6" r="1.7"/><circle cx="9" cy="12" r="1.7"/><circle cx="15" cy="12" r="1.7"/><circle cx="9" cy="18" r="1.7"/><circle cx="15" cy="18" r="1.7"/></g></svg>';
+    grip.addEventListener('keydown', (e) => {
+      const d = keyMove(e);
+      if (!d) return;
+      e.preventDefault();
+      const to = d === 'start' ? 0 : d === 'end' ? list.length - 1 : k + d;
+      if (to < 0 || to >= list.length || to === k) return;
+      app.saveItems(reorderItem(app.items, it.id, to, list));
+      app.announce(t('drag.moved', { name: it.name, n: to + 1, of: list.length }));
       redraw();
-      (document.querySelector(`[data-catmove="${it.id}:${d}"]`) as HTMLElement | null)?.focus({ preventScroll: true });
-    };
-    const flags = [it.favourite ? '★' : '', it.hidden ? t('cat.hidden') : '', it.askPrice ? t('cat.askPrice') : '', it.variants?.length ? t('cat.nSizes', { n: it.variants.length }) : ''].filter(Boolean).join(' · ');
+      (document.querySelector(`[data-catgrip="${it.id}"]`) as HTMLElement | null)?.focus({ preventScroll: true });
+    });
     table.append(el(
       'li',
-      { class: 'sh-catrow' + (it.hidden ? ' is-hidden' : ''), 'data-item': it.id },
+      { class: 'sh-catrow' + (it.hidden ? ' is-hidden' : '') + (soldOutToday(it, app.now()) ? ' is-out' : ''), 'data-item': it.id },
+      grip,
       box,
       el('span', { class: 'sh-catdot' + ((it.colour || cats.find((c) => c.id === it.category)?.colour) ? ' c-' + (it.colour || cats.find((c) => c.id === it.category)?.colour) : ''), 'aria-hidden': 'true' }),
       el('button', { type: 'button', class: 'sh-catname', onclick: (e) => openItemSheet(app, it, e.currentTarget as Element, () => redraw()) }, el('b', {}, it.name), el('small', {}, [it.code ?? '', (it.category && catName.get(it.category)) || '', flags].filter(Boolean).join(' · '))),
       el('span', { class: 'sh-catprice' }, app.priceText(it)),
       el('span', { class: 'sh-catmove' },
-        el('button', { type: 'button', class: 'sh-item-mv', 'data-catmove': `${it.id}:-1`, 'aria-label': t('till.moveEarlier', { name: it.name }), disabled: k === 0 || !!query.trim(), onclick: () => mv(-1) }, '↑'),
-        el('button', { type: 'button', class: 'sh-item-mv', 'data-catmove': `${it.id}:1`, 'aria-label': t('till.moveLater', { name: it.name }), disabled: k === list.length - 1 || !!query.trim(), onclick: () => mv(1) }, '↓'),
         el('button', { type: 'button', class: 'sh-item-mv', 'aria-label': t('cat.duplicateName', { name: it.name }), onclick: () => { app.saveItems(duplicateItem(app.items, it.id)); redraw(); } }, '⧉'),
       ),
     ));
+  }
+  // 0.8: drag a row by its grip (the grip moves it with the arrow keys too). Not while searching.
+  if (!query.trim()) {
+    dragSort({ container: table, items: '.sh-catrow', handle: '.sh-grip', onDrop: (from, to) => {
+      const it = list[from];
+      if (!it) return;
+      app.saveItems(reorderItem(app.items, it.id, to, list));
+      app.announce(t('drag.moved', { name: it.name, n: to + 1, of: list.length }));
+      redraw();
+    } });
   }
   const empty = list.length ? null : el('p', { class: 'sh-sub sh-empty', id: 'sh-cat-empty' }, query.trim() ? t('cat.noItemsMatch', { q: query.trim() }) : t('cat.noItemsHere'));
 
@@ -145,6 +175,15 @@ export function renderCatalogue(app: ShopApp): void {
       app.announce(t('cat.pricesChanged', { n: ids.size }));
       redraw();
     };
+    const gsel = app.groups.length ? el('select', { id: 'sh-bulk-groups', 'aria-label': t('opt.addToSelected') }, el('option', { value: '' }, t('opt.addToSelected')), ...app.groups.map((g) => el('option', { value: g.id }, g.name))) : null;
+    gsel?.addEventListener('change', () => {
+      const gid = gsel.value;
+      if (!gid) return;
+      app.saveItems(app.items.map((i) => (ids.has(i.id) && !i.groups?.includes(gid) ? { ...i, groups: [...(i.groups ?? []), gid] } : i)));
+      app.announce(t('opt.addedToN', { n: ids.size }));
+      redraw();
+    });
+    const outBtn = el('button', { type: 'button', class: 'u-btn alt sm', id: 'sh-bulk-out', onclick: () => { const anyOn = app.items.some((i) => ids.has(i.id) && !soldOutToday(i, app.now())); app.saveItems(app.items.map((i) => (ids.has(i.id) ? setSoldOut(i, anyOn, app.now()) : i))); redraw(); } }, t('stock.soldOutToday'));
     const flag = (key: 'favourite' | 'hidden', on: boolean, label: string, id: string) => el('button', { type: 'button', class: 'u-btn alt sm', id, onclick: () => { app.saveItems(app.items.map((i) => (ids.has(i.id) ? (on ? { ...i, [key]: true } : (({ [key]: _x, ...r }) => r)(i) as QuickItem) : i))); redraw(); } }, label);
     let armed = false;
     const del = el('button', { type: 'button', class: 'u-btn alt sm sh-it-del', id: 'sh-bulk-del', onclick: () => {
@@ -169,6 +208,8 @@ export function renderCatalogue(app: ShopApp): void {
       flag('favourite', false, t('cat.notFavourite'), 'sh-bulk-unfav'),
       flag('hidden', true, t('cat.hide'), 'sh-bulk-hide'),
       flag('hidden', false, t('cat.show'), 'sh-bulk-show'),
+      outBtn,
+      ...(gsel ? [gsel] : []),
       del,
       pctMsg,
     );
@@ -195,7 +236,7 @@ export function renderCatalogue(app: ShopApp): void {
     el(
       'div',
       { class: 'sh-catview', id: 'sh-catview' },
-      catBox,
+      el('div', { class: 'sh-catside' }, catBox, groupsSection(app, redraw)),
       el('section', { class: 'sh-catitems', 'aria-labelledby': 'sh-cat-items-h' },
         el('div', { class: 'sh-cat-tools' }, el('h2', { class: 'sh-eyebrow', id: 'sh-cat-items-h' }, t('cat.itemsCount', { n: list.length })), search, addItem),
         bulk,
@@ -286,6 +327,7 @@ function previewImport(app: ShopApp, text: string, done: () => void): void {
       el('button', { type: 'button', class: 'u-btn sm', id: 'sh-imp-go', disabled: p.added + p.updated === 0 && !replace, onclick: () => {
         app.saveCategories(p.result.categories);
         app.saveItems(p.result.items);
+        if (replace) for (const id of [...app.photos.keys()]) if (!p.result.items.some((i) => i.id === id)) app.savePhoto(id, '');
         m.close();
         app.announce(t('cat.imported', { n: p.added + p.updated }));
         done();

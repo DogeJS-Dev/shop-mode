@@ -117,7 +117,8 @@ describe('discounts (integer math)', () => {
     const rc = receiptOf(paid, 'Shop');
     expect(rc.sums.map((x) => x.label)).toEqual(['Subtotal', 'Discount 10%', 'Total']);
     expect(rc.sums[1]!.value).toBe('−$1.00');
-    expect(salesToCsv([paid]).split('\r\n')[1]!.endsWith(',1.00 (10%)')).toBe(true);
+    // 0.8 adds four columns after Discount (options, refunded amount, refunds, tab): empty here.
+    expect(salesToCsv([paid]).split('\r\n')[1]!.endsWith(',1.00 (10%),,,,')).toBe(true);
     const day = dayReport([paid], T0);
     expect(day.discounts).toEqual({ USD: 100n });
     expect(closeDayLines(day, 'Shop', String, String)).toContain('Discounts: $1.00');

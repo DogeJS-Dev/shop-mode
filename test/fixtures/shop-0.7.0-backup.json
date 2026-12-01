@@ -1,0 +1,186 @@
+{
+ "format": "dogejs-shop-backup",
+ "version": 2,
+ "app": "0.7.0",
+ "exportedAt": "2026-12-01T06:05:22.860Z",
+ "counts": {
+  "items": 10,
+  "categories": 3,
+  "sales": 5
+ },
+ "config": {
+  "version": 2,
+  "address": "DCre8zdBPGGqin7Yzz2X3SEGGAJz8DJRev",
+  "network": "mainnet",
+  "currency": "USD",
+  "shopName": "Corner Coffee",
+  "server": "",
+  "confirmations": 1,
+  "manualRates": {},
+  "theme": "auto",
+  "taxBp": 825,
+  "taxIncluded": false,
+  "tips": false,
+  "saleTimeoutMin": 15,
+  "paper": "80mm",
+  "serverChosen": false,
+  "chime": false,
+  "explorer": "https://dogechain.com/tx/{txid}",
+  "receiptLine": "",
+  "receiptFooter": "Thank you!",
+  "autoNewSec": 8,
+  "bufferBp": 0,
+  "bigText": false,
+  "contrast": false,
+  "staff": {
+   "on": true,
+   "roles": false,
+   "people": [
+    {
+     "id": "p1",
+     "name": "Ana",
+     "role": "manager",
+     "pin": null
+    },
+    {
+     "id": "p2",
+     "name": "Sam",
+     "role": "staff",
+     "pin": null
+    }
+   ]
+  },
+  "backupEvery": 7,
+  "taxNumber": "",
+  "leftHand": false,
+  "buzz": true
+ },
+ "categories": [
+  {
+   "id": "c1",
+   "name": "Coffee",
+   "colour": "yellow"
+  },
+  {
+   "id": "c2",
+   "name": "Tea & more",
+   "colour": "green"
+  },
+  {
+   "id": "c3",
+   "name": "Bakery",
+   "colour": "red"
+  }
+ ],
+ "items": [
+  {
+   "id": "i0",
+   "name": "Espresso",
+   "price": "300",
+   "currency": "USD",
+   "colour": "",
+   "category": "c1",
+   "favourite": true
+  },
+  {
+   "id": "i1",
+   "name": "Flat white",
+   "price": "450",
+   "currency": "USD",
+   "colour": "",
+   "category": "c1",
+   "code": "FW",
+   "favourite": true
+  },
+  {
+   "id": "i2",
+   "name": "Latte",
+   "price": "475",
+   "currency": "USD",
+   "colour": "",
+   "category": "c1",
+   "variants": [
+    {
+     "id": "s",
+     "name": "Small",
+     "price": "425"
+    },
+    {
+     "id": "l",
+     "name": "Large",
+     "price": "525"
+    }
+   ],
+   "favourite": true
+  },
+  {
+   "id": "i3",
+   "name": "Cappuccino",
+   "price": "450",
+   "currency": "USD",
+   "colour": "",
+   "category": "c1",
+   "favourite": true
+  },
+  {
+   "id": "i4",
+   "name": "Tea",
+   "price": "325",
+   "currency": "USD",
+   "colour": "",
+   "category": "c2",
+   "favourite": true
+  },
+  {
+   "id": "i5",
+   "name": "Chai latte",
+   "price": "475",
+   "currency": "USD",
+   "colour": "",
+   "category": "c2",
+   "favourite": true
+  },
+  {
+   "id": "i6",
+   "name": "Croissant",
+   "price": "375",
+   "currency": "USD",
+   "colour": "",
+   "category": "c3",
+   "favourite": true
+  },
+  {
+   "id": "i7",
+   "name": "Muffin",
+   "price": "350",
+   "currency": "USD",
+   "colour": "",
+   "category": "c3",
+   "favourite": true
+  },
+  {
+   "id": "i8",
+   "name": "Banana bread",
+   "price": "395",
+   "currency": "USD",
+   "colour": "",
+   "category": "c3"
+  },
+  {
+   "id": "i9",
+   "name": "Cookie",
+   "price": "225",
+   "currency": "USD",
+   "colour": "",
+   "category": "c3",
+   "hidden": true
+  }
+ ],
+ "sales": [
+{"id":"mx4am0arz5o9c","createdAt":1796105114883,"status":"marked","address":"DCre8zdBPGGqin7Yzz2X3SEGGAJz8DJRev","network":"mainnet","currency":"USD","baseKoinu":"6900000000","tag":1,"koinu":"6900000001","note":"","needConfirmations":1,"expiresAt":1796106014883,"fiatMinor":"1380","rateE8":"20000000","rateSource":"CoinGecko","rateTime":1795838231000,"lines":[{"name":"Flat white","qty":2,"unit":"450"},{"name":"Croissant","qty":1,"unit":"375"}],"subtotal":"1275","tax":"105","taxIncluded":false,"taxBp":825,"staff":"Ana","paidAt":1796105115382,"log":[{"at":1796105115383,"ev":"mark","by":"Ana"}],"updatedAt":1796105115383},
+{"id":"mx4am1lh2tfw0","createdAt":1796105116565,"status":"marked","address":"DCre8zdBPGGqin7Yzz2X3SEGGAJz8DJRev","network":"mainnet","currency":"USD","baseKoinu":"5005000000","tag":1,"koinu":"5005000001","note":"","needConfirmations":1,"expiresAt":1796106016565,"fiatMinor":"1001","rateE8":"20000000","rateSource":"CoinGecko","rateTime":1795838231000,"lines":[{"name":"Espresso","qty":2,"unit":"300"},{"name":"Tea","qty":1,"unit":"325"}],"subtotal":"925","tax":"76","taxIncluded":false,"taxBp":825,"staff":"Ana","paidAt":1796105117035,"log":[{"at":1796105117035,"ev":"mark","by":"Ana"},{"at":1796105121985,"ev":"refund","by":"Sam","note":"Refunded in cash"}],"updatedAt":1796105121985,"refund":{"at":1796105121985,"note":"Refunded in cash"}},
+{"id":"mx4am2m461mei","createdAt":1796105117884,"status":"cancelled","address":"DCre8zdBPGGqin7Yzz2X3SEGGAJz8DJRev","network":"mainnet","currency":"USD","baseKoinu":"2570000000","tag":1,"koinu":"2570000001","note":"","needConfirmations":1,"expiresAt":1796106017884,"fiatMinor":"514","rateE8":"20000000","rateSource":"CoinGecko","rateTime":1795838231000,"lines":[{"name":"Chai latte","qty":1,"unit":"475"}],"subtotal":"475","tax":"39","taxIncluded":false,"taxBp":825,"staff":"Ana","log":[{"at":1796105118450,"ev":"cancel","by":"Ana"}],"updatedAt":1796105118450},
+{"id":"mx4am3kedqg51","createdAt":1796105119118,"status":"marked","address":"DCre8zdBPGGqin7Yzz2X3SEGGAJz8DJRev","network":"mainnet","currency":"USD","baseKoinu":"4330000000","tag":1,"koinu":"4330000001","note":"","needConfirmations":1,"expiresAt":1796106019118,"fiatMinor":"866","rateE8":"20000000","rateSource":"CoinGecko","rateTime":1795838231000,"lines":[{"name":"Cappuccino","qty":1,"unit":"450"},{"name":"Muffin","qty":1,"unit":"350"}],"subtotal":"800","tax":"66","taxIncluded":false,"taxBp":825,"staff":"Ana","paidAt":1796105119583,"log":[{"at":1796105119583,"ev":"mark","by":"Ana"}],"updatedAt":1796105119583},
+{"id":"mx4am4wj6wpys","createdAt":1796105120851,"status":"marked","address":"DCre8zdBPGGqin7Yzz2X3SEGGAJz8DJRev","network":"mainnet","currency":"USD","baseKoinu":"4980000000","tag":1,"koinu":"4980000001","note":"","needConfirmations":1,"expiresAt":1796106020851,"fiatMinor":"996","rateE8":"20000000","rateSource":"CoinGecko","rateTime":1795838231000,"lines":[{"name":"Latte (Large)","qty":1,"unit":"525"},{"name":"Banana bread","qty":1,"unit":"395"}],"subtotal":"920","tax":"76","taxIncluded":false,"taxBp":825,"staff":"Sam","paidAt":1796105121315,"log":[{"at":1796105121315,"ev":"mark","by":"Sam"}],"updatedAt":1796105121315}
+]
+}
