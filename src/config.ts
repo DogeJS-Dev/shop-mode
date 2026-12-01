@@ -73,6 +73,13 @@ export interface Config {
   staff: StaffSettings;
   /** Days between backup reminders (0 = never remind). */
   backupEvery: BackupEvery;
+  /* 0.7.0 */
+  /** A tax or business number printed on receipts ('' = none). */
+  taxNumber: string;
+  /** Left-handed layout: the sale and Charge on the left, the items on the right. */
+  leftHand: boolean;
+  /** Vibrate when a payment arrives (phones that can). */
+  buzz: boolean;
 }
 
 /** Choices for backup reminders: every day, 3 days, week (default), 2 weeks, never. */
@@ -117,6 +124,9 @@ export const DEFAULT_CONFIG: Config = {
   contrast: false,
   staff: NO_STAFF,
   backupEvery: 7,
+  taxNumber: '',
+  leftHand: false,
+  buzz: true,
 };
 
 /**
@@ -204,6 +214,9 @@ export function sanitizeConfig(raw: unknown): Config {
   if (typeof r.contrast === 'boolean') c.contrast = r.contrast;
   c.staff = sanitizeStaff(r.staff);
   if (BACKUP_EVERY.includes(r.backupEvery as BackupEvery)) c.backupEvery = r.backupEvery as BackupEvery;
+  if (typeof r.taxNumber === 'string') c.taxNumber = r.taxNumber.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 40);
+  if (typeof r.leftHand === 'boolean') c.leftHand = r.leftHand;
+  if (typeof r.buzz === 'boolean') c.buzz = r.buzz;
   return c;
 }
 

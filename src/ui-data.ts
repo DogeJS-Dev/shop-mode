@@ -8,13 +8,14 @@ import { t, fmtDateTime, fmtMonth, fmtNum } from './i18n.js';
 import { parseBackup } from './backup.js';
 import { BACKUP_EVERY, type BackupEvery } from './config.js';
 import { DataCare, monthRange, monthStartOf, type DataCare as Care } from './care.js';
-import { closeDayLines, rangeReport } from './history.js';
+import { categoryTotals, closeDayLines, rangeReport } from './history.js';
 import { salesToCsv } from './csv.js';
 import { isIos, isStandalone } from './pwa.js';
 import { openInstallSheet } from './ui-install.js';
 import { askClear } from './ui-today.js';
 import { printLines } from './ui-print.js';
-import { emptyCart } from './cart.js';
+import { emptyCart, moneyText } from './cart.js';
+import type { Sale } from './sale.js';
 
 /** The Data section of Settings. */
 export function dataSection(app: ShopApp, set: (p: { backupEvery: BackupEvery }) => void): HTMLElement {
@@ -321,8 +322,14 @@ export async function monthExport(app: ShopApp, key: string, kind: 'csv' | 'prin
     app.announce(t('data.monthExported'));
     return;
   }
+  await rangeSummary(app, a, b, t('data.monthSummary', { month: fmtMonth(a) }), sales);
+}
+
+/** A summary of any range (a week, a month): totals, by category, by item, by staff, by day. */
+export async function rangeSummary(app: ShopApp, a: number, b: number, title: string, given?: Sale[], opener: Element | null = null): Promise<void> {
+  const sales = given ?? (app.demo || app.deps.store.mode !== 'idb' ? app.allSales().filter((s) => s.createdAt >= a && s.createdAt < b) : await app.care.salesBetween(a, b));
   const r = rangeReport(sales, a, b);
-  const lines = closeDayLines(r, app.cfg.shopName, (x) => fmtDateTime(x), (x) => fmtMonth(x), t('data.monthSummary', { month: fmtMonth(a) }));
+  const lines = closeDayLines(r, app.cfg.shopName, (x) => fmtDateTime(x), (x) => fmtMonth(x), title, categoryTotals(r.items, app.items, app.categories));
   // By day
   const byDay = new Map<number, { n: number; amount: bigint }>();
   for (const s of sales) {
@@ -335,9 +342,17 @@ export async function monthExport(app: ShopApp, key: string, kind: 'csv' | 'prin
     byDay.set(k, e);
   }
   if (byDay.size) {
-    const { moneyText } = await import('./cart.js');
     lines.push('', t('data.byDay'));
-    for (const [k, e] of [...byDay.entries()].sort((x, y) => x[0] - y[0])) lines.push(t('data.dayLine', { day: new Date(k).toLocaleDateString(undefined, { day: 'numeric', month: 'short' }), n: e.n, amount: moneyText(e.amount, r.main) }));
+    for (const [k, e] of [...byDay.entries()].sort((x, y) => x[0] - y[0])) lines.push(t('data.dayLine', { day: new Date(k).toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' }), n: e.n, amount: moneyText(e.amount, r.main) }));
   }
-  printLines(app, lines, t('data.monthSummary', { month: fmtMonth(a) }));
+  printLines(app, lines, title, opener);
+}
+
+/** Monday 00:00 of the week containing `t` (local time), and the Monday after. */
+export function weekRange(tm: number): [number, number] {
+  const d = new Date(tm);
+  const back = (d.getDay() + 6) % 7;
+  const a = new Date(d.getFullYear(), d.getMonth(), d.getDate() - back).getTime();
+  const e = new Date(d.getFullYear(), d.getMonth(), d.getDate() - back + 7).getTime();
+  return [a, e];
 }

@@ -3,7 +3,7 @@ import type { ShopApp } from './app.js';
 import { fullTime, hhmm, dayName } from './app.js';
 import { clear, copyText, copyWithFlash, el, flashButton, put } from './dom.js';
 import { receiptOf, receiptText, type Receipt } from './receipt.js';
-import { closeDayLines, type DayReport } from './history.js';
+import { categoryTotals, closeDayLines, type DayReport } from './history.js';
 import { buildPaymentLink } from './uri.js';
 import { qrSvg } from './qr.js';
 import { t } from './i18n.js';
@@ -18,8 +18,10 @@ const CHECK_SVG = '<svg viewBox="0 0 20 20" aria-hidden="true" focusable="false"
  */
 export function receiptNode(r: Receipt, opts: { screen?: boolean } = {}): HTMLElement {
   const box = el('div', { class: 'rc' + (r.status.kind === 'paid' || r.status.kind === 'marked' ? ' is-paid' : '') });
+  if (r.logo) box.append(el('img', { class: 'rc-logo', src: r.logo, alt: '' }));
   box.append(el('p', { class: 'rc-shop' }, r.shop));
   if (r.line) box.append(el('p', { class: 'rc-line' }, r.line));
+  if (r.taxNumber) box.append(el('p', { class: 'rc-line rc-taxno' }, r.taxNumber));
   box.append(el('p', { class: 'rc-time' }, el('span', {}, fullTime(r.time)), el('span', {}, t('print.sale') + r.ref)));
   if (r.items.length) {
     const tv = el('table', { class: 'rc-items' });
@@ -93,7 +95,7 @@ export function printNode(app: ShopApp, kind: '80mm' | 'a4' | 'a5', node: HTMLEl
 export function openReceipt(app: ShopApp, id: string, opener: Element | null): void {
   const s = app.allSales().find((x) => x.id === id);
   if (!s) return;
-  const r = receiptOf(s, app.demo ? { ...app.cfg, explorer: '' } : app.cfg);
+  const r = receiptOf(s, app.demo ? { ...app.cfg, explorer: '' } : { ...app.cfg, logo: app.logo });
   const m = app.modals.receipt;
   clear(m.body);
   clear(m.foot);
@@ -106,7 +108,10 @@ export function openReceipt(app: ShopApp, id: string, opener: Element | null): v
     flashButton(shareBtn, ok ? t('print.copied') : t('print.couldNotCopy'), ok);
   } }, canShare ? t('print.share') : t('print.copyText'));
   const paper = app.cfg.paper;
+  // 0.7: email the receipt (the customer's own mail app; nothing is sent by Shop).
+  const mail = 'mailto:?subject=' + encodeURIComponent(t('print.mailSubject', { shop: r.shop, ref: r.ref })) + '&body=' + encodeURIComponent(text);
   m.foot.append(
+    el('a', { class: 'u-btn alt sm', id: 'sh-rc-mail', href: mail }, t('print.email')),
     shareBtn,
     el('button', { type: 'button', class: 'u-btn sm', id: 'sh-rc-print', onclick: () => printNode(app, paper, el('div', { class: 'rc-print' }, receiptNode(r))) }, paper === 'a4' ? t('print.printA4') : t('print.print80Mm')),
   );
@@ -117,13 +122,13 @@ export function openReceipt(app: ShopApp, id: string, opener: Element | null): v
 
 /** "Close the day": the summary with Print and Share. */
 export function openDaySummary(app: ShopApp, r: DayReport, opener: Element | null): void {
-  const lines = closeDayLines(r, app.cfg.shopName, hhmm, (tv) => dayName(tv));
+  const lines = closeDayLines(r, app.cfg.shopName, hhmm, (tv) => dayName(tv), undefined, categoryTotals(r.items, app.items, app.categories));
   // Close the day: the backup state, and a dated backup into the chosen folder (when there is one).
   const extra: HTMLElement[] = [];
   if (!app.demo) {
     const b = app.care.backupState();
     const line = el('p', { class: 'sh-lastbackup' + (b.due ? ' is-due' : ''), id: 'sh-day-backup' }, t('data.lastBackup', { ago: b.ago }), ' ');
-    line.append(el('button', { type: 'button', class: 'ap-textbtn', id: 'sh-day-backupnow', onclick: async () => { await app.care.backupDownload(); line.firstChild!.textContent = t('data.lastBackup', { ago: app.care.backupState().ago }) + ' '; line.className = 'sh-lastbackup'; } }, t('care.backUpNow')));
+    line.append(el('button', { type: 'button', class: 'u-btn ' + (b.due ? '' : 'alt ') + 'sm', id: 'sh-day-backupnow', onclick: async () => { await app.care.backupDownload(); line.firstChild!.textContent = t('data.lastBackup', { ago: app.care.backupState().ago }) + ' '; line.className = 'sh-lastbackup'; } }, t('care.backUpNow')));
     extra.push(line);
     if (app.deps.store.loadUi().folderName) {
       const f = el('p', { class: 'u-help', id: 'sh-day-folder', role: 'status' }, t('data.folderSaving'));
@@ -141,7 +146,7 @@ export function printLines(app: ShopApp, lines: string[], heading: string, opene
   clear(m.foot);
   const h = m.head.querySelector('h3');
   if (h) h.textContent = heading;
-  const heads = new Set([t('report.byItem'), t('report.byStaff'), t('data.byDay')]);
+  const heads = new Set([t('report.byItem'), t('report.byStaff'), t('data.byDay'), t('report.byCategory')]);
   const node = () => {
     const box = el('div', { class: 'rc rc-day' });
     const [shop, title, , ...rest] = lines;

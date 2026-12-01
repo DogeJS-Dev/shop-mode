@@ -10,7 +10,9 @@ import { SALES_WARN_AT } from './backup.js';
 import { MAX_SALES, windowStart } from './store.js';
 import { salesToCsv } from './csv.js';
 import { openDaySummary, openReceipt } from './ui-print.js';
-import { t } from './i18n.js';
+import { t, fmtMonth, fmtShortDate } from './i18n.js';
+import { rangeSummary, weekRange } from './ui-data.js';
+import { monthRange } from './care.js';
 
 type Filter = 'all' | 'paid' | 'open' | 'refunded';
 let query = '';
@@ -200,6 +202,13 @@ export function renderToday(app: ShopApp): void {
 
   const csvBtn = el('button', { type: 'button', class: 'sh-btn', id: 'sh-csv', disabled: shown.length === 0, onclick: () => exportCsv(app, shown.slice().reverse(), day) }, t('today.exportCsv'));
   const closeBtn = el('button', { type: 'button', class: 'sh-btn primary', id: 'sh-closeday', disabled: shown.length === 0, onclick: (e) => openDaySummary(app, r, e.currentTarget as Element) }, t('till.closeTheDay'));
+  // 0.7: the week and the month at a glance (the same sheet as Close the day: share or print).
+  const ranges = el(
+    'div',
+    { class: 'sh-ranges', id: 'sh-ranges' },
+    el('button', { type: 'button', class: 'sh-btn', id: 'sh-week', onclick: (e) => { const [a, b] = weekRange(day); void rangeSummary(app, a, b, t('today.weekOf', { day: fmtShortDate(a) }), undefined, e.currentTarget as Element); } }, t('today.thisWeek')),
+    el('button', { type: 'button', class: 'sh-btn', id: 'sh-month', onclick: (e) => { const [a, b] = monthRange(day); void rangeSummary(app, a, b, t('data.monthSummary', { month: fmtMonth(a) }), undefined, e.currentTarget as Element); } }, t('today.thisMonth')),
+  );
   const clearBtn = el('button', { type: 'button', class: 'ap-textbtn', id: 'sh-clear', disabled: all.length === 0, onclick: (e) => app.guard(t('today.enterTheStaffPin2'), () => askClear(app, e.currentTarget as Element), e.currentTarget as Element) }, t('settings.deleteAllSales'));
 
   host.append(
@@ -209,7 +218,7 @@ export function renderToday(app: ShopApp): void {
       { class: 'sh-todayview', id: 'sh-todayview' },
       el('div', { class: 'sh-today-top' }, nav, el('div', { class: 'sh-today-btns' }, csvBtn, closeBtn)),
       safetyNote(app),
-      el('div', { class: 'sh-today-grid' }, el('div', { class: 'sh-today-a' }, summary, chart, byItem), el('section', { class: 'sh-today-b', 'aria-label': t('today.sales') }, listTools, list, empty)),
+      el('div', { class: 'sh-today-grid' }, el('div', { class: 'sh-today-a' }, summary, ranges, chart, byItem), el('section', { class: 'sh-today-b', 'aria-label': t('today.sales') }, listTools, list, empty)),
       el('p', { class: 'sh-today-foot' }, clearBtn, el('span', { class: 'sh-sub' }, t('today.salesAreKeptIn'))),
     ),
   );
@@ -236,6 +245,13 @@ export function askClear(app: ShopApp, opener: Element | null): void {
   if (h) h.textContent = t('today.deleteAllSales');
   const n = app.allSales().length;
   m.body.append(el('p', {}, t('today.thisRemovesSalesFrom', { n: n })));
+  // 0.7: export before delete. The last backup is shown, with a button to make one now.
+  if (!app.demo && n) {
+    const b = app.care.backupState();
+    const line = el('p', { class: 'sh-lastbackup' + (b.due ? ' is-due' : ''), id: 'sh-clear-backup' }, t('data.lastBackup', { ago: b.ago }), ' ');
+    line.append(el('button', { type: 'button', class: 'u-btn sm', id: 'sh-clear-backupnow', onclick: async () => { await app.care.backupDownload(); line.firstChild!.textContent = t('data.lastBackup', { ago: app.care.backupState().ago }) + ' '; line.className = 'sh-lastbackup'; } }, t('today.backUpFirst')));
+    m.body.append(line);
+  }
   m.foot.append(
     el('button', { type: 'button', class: 'u-btn alt sm', id: 'sh-clear-no', onclick: () => m.close() }, t('today.keepThem')),
     el('button', { type: 'button', class: 'u-btn sm', id: 'sh-clear-yes', onclick: () => {

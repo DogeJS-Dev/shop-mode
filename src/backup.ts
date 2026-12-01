@@ -3,6 +3,7 @@
  * in it (the till never has any). The staff PIN is left out, so a restored till starts unlocked.
  */
 import { sanitizeConfig, type Config } from './config.js';
+import { isLogo } from './store.js';
 import { sanitizeItems, type QuickItem } from './cart.js';
 import { isSale } from './store.js';
 import { sanitizeCategories, type Category } from './catalogue.js';
@@ -22,14 +23,16 @@ export interface ShopData {
   sales: Sale[];
   /** 0.6 */
   categories?: Category[];
+  /** 0.7: the shop's logo (data URL), when there is one. */
+  logo?: string;
 }
 
 /** The backup file's text. No keys (the till has none), no PIN hashes (shop or staff). */
-export function makeBackup(d: ShopData, now: number, app = '0.6.0'): string {
+export function makeBackup(d: ShopData, now: number, app = '0.7.0'): string {
   const { pin: _pin, ...config } = d.config;
   const out = { ...config, staff: staffForBackup(d.config.staff) };
   // One sale per line keeps the file readable and quick to write for tens of thousands of sales.
-  const head = JSON.stringify({ format: BACKUP_FORMAT, version: BACKUP_VERSION, app, exportedAt: new Date(now).toISOString(), counts: { items: d.items.length, categories: d.categories?.length ?? 0, sales: d.sales.length }, config: out, categories: d.categories ?? [], items: d.items }, null, 1);
+  const head = JSON.stringify({ format: BACKUP_FORMAT, version: BACKUP_VERSION, app, exportedAt: new Date(now).toISOString(), counts: { items: d.items.length, categories: d.categories?.length ?? 0, sales: d.sales.length }, config: out, categories: d.categories ?? [], ...(d.logo && isLogo(d.logo) ? { logo: d.logo } : {}), items: d.items }, null, 1);
   return head.slice(0, -2) + ',\n "sales": [' + (d.sales.length ? '\n' + d.sales.map((x) => JSON.stringify(x)).join(',\n') + '\n' : '') + ']\n}';
 }
 
@@ -66,7 +69,7 @@ export function parseBackup(text: string): RestoreResult {
   const raw = Array.isArray(o.sales) ? o.sales : [];
   const sales = raw.filter(isSale);
   const at = typeof o.exportedAt === 'string' ? Date.parse(o.exportedAt) : NaN;
-  return { ok: true, data: { config, items, sales, categories }, skipped: raw.length - sales.length, info: { version: o.version, app: typeof o.app === 'string' ? o.app.slice(0, 12) : '', exportedAt: Number.isFinite(at) ? at : null } };
+  return { ok: true, data: { config, items, sales, categories, ...(isLogo(o.logo) ? { logo: o.logo } : {}) }, skipped: raw.length - sales.length, info: { version: o.version, app: typeof o.app === 'string' ? o.app.slice(0, 12) : '', exportedAt: Number.isFinite(at) ? at : null } };
 }
 
 /** How far a sale has got: a restored copy only replaces the current one when it is at least as far along. */

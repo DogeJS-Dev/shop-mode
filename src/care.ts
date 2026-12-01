@@ -16,7 +16,7 @@ import { sanitizeConfig, type Config } from './config.js';
 import { sanitizeItems, type QuickItem } from './cart.js';
 import { sanitizeCategories, type Category } from './catalogue.js';
 
-export const APP_VERSION = '0.6.0';
+export const APP_VERSION = '0.7.0';
 /** Months older than this many are offered for the archive. */
 export const ARCHIVE_AFTER_MONTHS = 3;
 /** Transfer codes start with this (the version of the code's format). */
@@ -179,7 +179,8 @@ export class DataCare {
 
   async backupText(): Promise<{ text: string; sales: number }> {
     const sales = await this.allSales();
-    const data: ShopData = { config: this.app.cfg, items: this.app.items, categories: this.app.categories, sales };
+    const logo = this.app.deps.store.loadLogo();
+    const data: ShopData = { config: this.app.cfg, items: this.app.items, categories: this.app.categories, sales, ...(logo ? { logo } : {}) };
     return { text: makeBackup(data, this.app.now(), APP_VERSION), sales: sales.length };
   }
 
@@ -305,6 +306,7 @@ export class DataCare {
     this.app.saveConfig();
     this.app.saveItems(d.items);
     this.app.saveCategories(d.categories ?? []);
+    if (d.logo) this.app.deps.store.saveLogo(d.logo);
     await this.reload(replace || !this.db ? sales : undefined);
     return { ok: true, sales: d.sales.length, items: d.items.length };
   }

@@ -217,7 +217,7 @@ export function openSettings(app: ShopApp, opener: Element, focusId?: string): v
     const a = app.autoCheck();
     const url = app.serverUrl();
     if (a.on) detectState.append(el('span', { class: 'u-ok' }, isPublicService(url) ? t('settings.onPaymentsAreChecked2') : t('settings.onPaymentsAreChecked')));
-    else detectState.append(el('span', { class: 'u-bad' }, t('settings.automaticCheckingIsOff', { why: a.why })));
+    else detectState.append(el('span', { class: 'sh-calm' }, t('settings.automaticCheckingIsOff', { why: a.why })));
   };
   drawDetectState();
   const confSel = el('select', { id: 'sh-s-conf' });
@@ -351,13 +351,94 @@ export function openSettings(app: ShopApp, opener: Element, focusId?: string): v
     app.render();
   });
 
+  /* 0.7: logo, tax number, left-handed, vibrate, customer display, Advanced */
+  const logoHost = el('div', { class: 'sh-s-logo', id: 'sh-s-logo' });
+  const logoFile = el('input', { type: 'file', accept: 'image/png,image/jpeg,image/webp,image/gif,image/svg+xml', id: 'sh-s-logofile', class: 'ap-offscreen', tabindex: '-1', 'aria-hidden': 'true' });
+  const drawLogo = (msg = '') => {
+    clear(logoHost);
+    logoHost.append(
+      app.logo ? el('img', { class: 'sh-s-logoimg', src: app.logo, alt: t('settings.logoAlt') }) : el('span', { class: 'sh-s-logonone', 'aria-hidden': 'true' }, '+'),
+      el(
+        'div',
+        { class: 'sh-s-logot' },
+        el('b', {}, t('settings.logo'), el('span', { class: 'sh-opt' }, t('till.optional'))),
+        el('small', {}, msg || t('settings.logoHelp')),
+        el('span', { class: 'u-row' }, el('button', { type: 'button', class: 'u-btn alt sm', id: 'sh-s-logo-pick', onclick: () => logoFile.click() }, app.logo ? t('settings.logoChange') : t('settings.logoPick')), app.logo ? el('button', { type: 'button', class: 'u-btn alt sm', id: 'sh-s-logo-x', onclick: () => { app.logo = ''; app.deps.store.saveLogo(''); drawLogo(); app.postDisplay(); } }, t('settings.logoRemove')) : null),
+      ),
+    );
+  };
+  logoFile.addEventListener('change', () => {
+    const f = logoFile.files?.[0];
+    logoFile.value = '';
+    if (!f) return;
+    void shrinkImage(f, 256).then((url) => {
+      if (!url || !app.deps.store.saveLogo(url)) return drawLogo(t('settings.logoBad'));
+      app.logo = url;
+      drawLogo();
+      app.postDisplay();
+    });
+  });
+  drawLogo();
+  const taxNo = el('input', { type: 'text', id: 'sh-s-taxno', maxlength: '40', autocomplete: 'off', placeholder: t('settings.taxNumberPh') });
+  taxNo.value = app.cfg.taxNumber;
+  taxNo.addEventListener('input', () => set({ taxNumber: taxNo.value.trim().slice(0, 40) }));
+  const buzzSw = sw('sh-s-buzz', t('settings.buzzWhenPaid'), t('settings.buzzHelp'), app.cfg.buzz, (v) => set({ buzz: v }));
+  const leftSw = sw('sh-s-left', t('settings.leftHand'), t('settings.leftHandHelp'), app.cfg.leftHand, (v) => { set({ leftHand: v }); app.applyTheme(); });
+  const displayRow = el('div', { class: 'u-set', id: 'sh-s-displayrow' }, el('div', {}, el('b', {}, t('settings.customerDisplay')), el('small', {}, t('settings.customerDisplayHelp'))), el('button', { type: 'button', class: 'u-btn alt sm', id: 'sh-s-display', disabled: demo || typeof BroadcastChannel === 'undefined', onclick: () => app.openDisplay() }, t('settings.customerDisplayOpen')));
+  const adv = el('details', { class: 'sh-s-adv', id: 'sh-s-adv' }) as HTMLDetailsElement;
+  adv.open = !!app.deps.store.loadUi().advanced;
+  adv.addEventListener('toggle', () => app.deps.store.patchUi({ advanced: adv.open }));
+
   m.body.append(
     el('nav', { class: 'sh-s-nav', 'aria-label': t('settings.settingsSections') }, ...[['sh-s-shop', t('till.shop')], ['sh-s-detect', t('settings.payments')], ['sh-s-sell', t('settings.selling')], ['sh-s-receipts', t('settings.receipts')], ['sh-s-lockgroup', 'PIN'], ['sh-s-staffgroup', t('staff.staff')], ['sh-s-device', t('settings.data')]].map(([id, tv]) => el('a', { href: '#' + id, class: 'sh-s-jump', onclick: (e) => { e.preventDefault(); jumpTo(id as string); } }, tv as string))),
-    group('sh-s-shop', t('till.shop'), el('label', { for: 'sh-s-name' }, t('settings.shopName')), nameIn, el('label', { for: 'sh-s-cur' }, t('till.pricesIn')), curSel, el('label', { for: 'sh-s-addr' }, t('till.yourDogecoinAddress')), addrIn, addrState),
+    group('sh-s-shop', t('till.shop'), el('label', { for: 'sh-s-name' }, t('settings.shopName')), nameIn, logoHost, logoFile, el('label', { for: 'sh-s-cur' }, t('till.pricesIn')), curSel, el('label', { for: 'sh-s-addr' }, t('till.yourDogecoinAddress')), addrIn, addrState),
     group(
       'sh-s-detect',
       t('settings.payments'),
       detectState,
+      demo || !app.usesFree() ? null : el('p', { class: 'u-help', id: 'sh-s-capacity' }, t('settings.capacity')),
+      chimeSw,
+      buzzSw,
+    ),
+    group(
+      'sh-s-sell',
+      t('settings.selling'),
+      el('div', { class: 'u-set' }, el('div', {}, el('b', {}, t('till.items3')), itemsLine), el('button', { type: 'button', class: 'u-btn alt sm', id: 'sh-s-items', onclick: () => { m.close(); openCatalogue(app, null); } }, t('cat.openCatalogue'))),
+      el('div', { class: 'u-set' }, el('div', {}, el('b', {}, el('label', { for: 'sh-s-tax' }, t('settings.salesTax'))), taxState), el('div', { class: 'sh-taxrow' }, taxIn, taxMode)),
+      sw('sh-s-tips', t('settings.askForATip'), t('settings.theCustomerScreenOffers'), app.cfg.tips, (v) => set({ tips: v })),
+      displayRow,
+    ),
+    group(
+      'sh-s-receipts',
+      t('settings.receipts'),
+      el('div', { class: 'u-set' }, el('div', {}, el('b', {}, el('label', { for: 'sh-s-paper' }, t('settings.receiptPaper'))), el('small', {}, t('settings.receiptsAndTheDay'))), paperSel),
+      el('label', { for: 'sh-s-rline' }, t('settings.lineUnderTheShop'), el('span', { class: 'sh-opt' }, t('till.optional'))),
+      rLine,
+      el('label', { for: 'sh-s-taxno' }, t('settings.taxNumber'), el('span', { class: 'sh-opt' }, t('till.optional'))),
+      taxNo,
+      el('label', { for: 'sh-s-rfoot' }, t('settings.lastLine')),
+      rFoot,
+    ),
+    group(
+      'sh-s-look',
+      t('settings.appearance'),
+      el('div', { class: 'u-set' }, el('div', {}, el('b', {}, el('label', { for: 'sh-s-theme' }, t('settings.theme'))), el('small', {}, t('settings.darkIsEasierOn'))), themeSel),
+      sw('sh-s-big', t('settings.largerText'), t('settings.biggerWordsAndNumbers'), app.cfg.bigText, (v) => { set({ bigText: v }); app.applyTheme(); }),
+      sw('sh-s-contrast', t('settings.highContrast'), t('settings.darkerTextAndStronger'), app.cfg.contrast, (v) => { set({ contrast: v }); app.applyTheme(); }),
+      leftSw,
+    ),
+    group('sh-s-lockgroup', t('till.staffPin'), pinHost),
+    ...(demo ? [] : [group('sh-s-staffgroup', t('staff.staffTitle'), staffSection(app, (st) => set({ staff: st })))]),
+    device,
+    group('sh-s-signgroup', t('settings.counterSign'), el('p', { class: 'u-help' }, t('settings.aPrintableA5Sign')), el('div', { class: 'u-row' }, el('button', { type: 'button', class: 'u-btn alt sm', id: 'sh-s-print', disabled: !app.cfg.address, onclick: () => printSign(app) }, t('settings.printCounterSign')))),
+    adv,
+  );
+  // Advanced: everything a shop rarely changes, in one place, closed by default.
+  adv.append(
+    el('summary', { class: 'sh-s-advsum' }, el('b', {}, t('settings.advanced')), el('small', {}, t('settings.advancedHelp'))),
+    group(
+      'sh-s-checking',
+      t('settings.paymentChecking'),
       freeHost,
       el('div', { class: 'u-set' }, el('div', {}, el('b', {}, el('label', { for: 'sh-s-conf' }, t('settings.theScreenTurnsGreen'))), el('small', {}, t('settings.recommendedAfter1Confirmation'))), confSel),
       el(
@@ -366,7 +447,6 @@ export function openSettings(app: ShopApp, opener: Element, focusId?: string): v
         el('summary', {}, t('settings.why1Confirmation')),
         el('p', { class: 'u-help' }, t('settings.aPaymentIsSeen')),
       ),
-      chimeSw,
       el('div', { class: 'u-set' }, el('div', {}, el('b', {}, el('label', { for: 'sh-s-autonew' }, t('settings.nextSaleStarts'))), el('small', {}, t('settings.afterPaidTheTill'))), autoSel),
       el(
         'details',
@@ -382,44 +462,16 @@ export function openSettings(app: ShopApp, opener: Element, focusId?: string): v
         el('p', { class: 'u-help' }, t('settings.theTillChecksAs')),
       ),
     ),
-    group(
-      'sh-s-sell',
-      t('settings.selling'),
-      el('div', { class: 'u-set' }, el('div', {}, el('b', {}, t('till.items3')), itemsLine), el('button', { type: 'button', class: 'u-btn alt sm', id: 'sh-s-items', onclick: () => { m.close(); openCatalogue(app, null); } }, t('cat.openCatalogue'))),
-      el('div', { class: 'u-set' }, el('div', {}, el('b', {}, el('label', { for: 'sh-s-tax' }, t('settings.salesTax'))), taxState), el('div', { class: 'sh-taxrow' }, taxIn, taxMode)),
-      sw('sh-s-tips', t('settings.askForATip'), t('settings.theCustomerScreenOffers'), app.cfg.tips, (v) => set({ tips: v })),
-    ),
-    group(
-      'sh-s-receipts',
-      t('settings.receipts'),
-      el('div', { class: 'u-set' }, el('div', {}, el('b', {}, el('label', { for: 'sh-s-paper' }, t('settings.receiptPaper'))), el('small', {}, t('settings.receiptsAndTheDay'))), paperSel),
-      el('label', { for: 'sh-s-rline' }, t('settings.lineUnderTheShop'), el('span', { class: 'sh-opt' }, t('till.optional'))),
-      rLine,
-      el('label', { for: 'sh-s-rfoot' }, t('settings.lastLine')),
-      rFoot,
-      el('label', { for: 'sh-s-explorer' }, t('settings.transactionLink')),
-      rExp,
-      rExpState,
-    ),
     group('sh-s-rategroup', t('settings.exchangeRate'), rateWrap, demo || !isFiat(app.cfg.currency) ? null : bufRow),
-    group(
-      'sh-s-look',
-      t('settings.appearance'),
-      el('div', { class: 'u-set' }, el('div', {}, el('b', {}, el('label', { for: 'sh-s-theme' }, t('settings.theme'))), el('small', {}, t('settings.darkIsEasierOn'))), themeSel),
-      sw('sh-s-big', t('settings.largerText'), t('settings.biggerWordsAndNumbers'), app.cfg.bigText, (v) => { set({ bigText: v }); app.applyTheme(); }),
-      sw('sh-s-contrast', t('settings.highContrast'), t('settings.darkerTextAndStronger'), app.cfg.contrast, (v) => { set({ contrast: v }); app.applyTheme(); }),
-      el('div', { class: 'u-set' }, el('div', {}, el('b', {}, el('label', { for: 'sh-s-lang' }, t('settings.language'))), el('small', {}, t('settings.languageHelp'))), langSel),
-    ),
-    group('sh-s-lockgroup', t('till.staffPin'), pinHost),
-    ...(demo ? [] : [group('sh-s-staffgroup', t('staff.staffTitle'), staffSection(app, (st) => set({ staff: st })))]),
-    device,
-    group('sh-s-signgroup', t('settings.counterSign'), el('p', { class: 'u-help' }, t('settings.aPrintableA5Sign')), el('div', { class: 'u-row' }, el('button', { type: 'button', class: 'u-btn alt sm', id: 'sh-s-print', disabled: !app.cfg.address, onclick: () => printSign(app) }, t('settings.printCounterSign')))),
+    group('sh-s-receiptsadv', t('settings.receipts'), el('label', { for: 'sh-s-explorer' }, t('settings.transactionLink')), rExp, rExpState),
+    group('sh-s-langgroup', t('settings.language'), el('div', { class: 'u-set' }, el('div', {}, el('b', {}, el('label', { for: 'sh-s-lang' }, t('settings.language'))), el('small', {}, t('settings.languageHelp'))), langSel)),
     group('sh-s-other', t('settings.notAtACounter'), el('p', { class: 'u-help' }, t('settings.toAskOnePerson'), el('a', { class: 'ap-textbtn', href: '../../link/' }, t('settings.makeAPaymentLink')), '.')),
   );
   /** Scrolls the settings body (only it: the dialog's title and close button stay put) so a section starts just under the section bar. */
   const jumpTo = (id: string) => {
     const tv = document.getElementById(id);
     if (!tv) return;
+    for (let d = tv.closest('details'); d; d = d.parentElement?.closest('details') ?? null) d.open = true;
     const body = m.body;
     const nav = body.querySelector<HTMLElement>('.sh-s-nav');
     const top = tv.getBoundingClientRect().top - body.getBoundingClientRect().top + body.scrollTop - (nav ? nav.offsetHeight : 0) - 4;
@@ -437,4 +489,41 @@ export function openSettings(app: ShopApp, opener: Element, focusId?: string): v
   }, { once: true });
   m.open(opener);
   if (focusId) window.setTimeout(() => jumpTo(focusId), 30);
+}
+
+/**
+ * A picked image made into a small logo: drawn at most `max` px on its longer side and saved as PNG (or JPEG
+ * when the PNG would be large). '' when the file is not an image the browser can read.
+ */
+export function shrinkImage(file: Blob, max: number): Promise<string> {
+  return new Promise((resolve) => {
+    if (file.size > 15 * 1024 * 1024) return resolve('');
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const k = Math.min(1, max / Math.max(img.naturalWidth || max, img.naturalHeight || max));
+        const w = Math.max(1, Math.round((img.naturalWidth || max) * k));
+        const h = Math.max(1, Math.round((img.naturalHeight || max) * k));
+        const c = document.createElement('canvas');
+        c.width = w;
+        c.height = h;
+        const g = c.getContext('2d');
+        if (!g) return resolve('');
+        g.drawImage(img, 0, 0, w, h);
+        let out = c.toDataURL('image/png');
+        if (out.length > 90_000) out = c.toDataURL('image/jpeg', 0.86);
+        resolve(out.startsWith('data:image/') ? out : '');
+      } catch {
+        resolve('');
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      resolve('');
+    };
+    img.src = url;
+  });
 }

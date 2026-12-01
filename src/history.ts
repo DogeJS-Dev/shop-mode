@@ -140,8 +140,30 @@ export function hourRange(r: DayReport): [number, number] {
   return [lo, hi];
 }
 
-/** The "Close the day" summary as plain lines (printed and shared). */
-export function closeDayLines(r: DayReport, shopName: string, fmtTime: (tv: number) => string, fmtDate: (tv: number) => string, title?: string): string[] {
+/**
+ * 0.7: takings by category. Sale lines keep the item's name, not its category, so each name is looked up in
+ * the catalogue as it is now; names it does not have (typed amounts, renamed or removed items) count as Other.
+ */
+export function categoryTotals(rows: readonly { name: string; qty: number; amount: bigint }[], items: readonly { name: string; category?: string }[], categories: readonly { id: string; name: string }[]): { name: string; qty: number; amount: bigint }[] {
+  if (!categories.length) return [];
+  const catName = new Map(categories.map((c) => [c.id, c.name]));
+  const of = new Map<string, string>();
+  for (const i of items) if (i.category && catName.has(i.category) && !of.has(i.name)) of.set(i.name, catName.get(i.category) as string);
+  const out = new Map<string, { name: string; qty: number; amount: bigint }>();
+  const other = t('cat.other');
+  for (const r of rows) {
+    // a size is sold as "Latte (Large)": its item is "Latte"
+    const k = of.get(r.name) ?? of.get(r.name.replace(/ \([^()]*\)$/, '')) ?? other;
+    const e = out.get(k) ?? { name: k, qty: 0, amount: 0n };
+    e.qty += r.qty;
+    e.amount += r.amount;
+    out.set(k, e);
+  }
+  return [...out.values()].sort((a, b) => (b.amount > a.amount ? 1 : b.amount < a.amount ? -1 : b.qty - a.qty || a.name.localeCompare(b.name)));
+}
+
+/** The "Close the day" summary as plain lines (printed and shared). `cats`: takings by category (0.7). */
+export function closeDayLines(r: DayReport, shopName: string, fmtTime: (tv: number) => string, fmtDate: (tv: number) => string, title?: string, cats: readonly { name: string; qty: number; amount: bigint }[] = []): string[] {
   const out: string[] = [];
   out.push(shopName || t('till.shop'), title ?? t('report.daySummary', { amount: fmtDate(r.dayStart) }), '');
   out.push(t('report.sales', { count: r.count }));
@@ -162,6 +184,10 @@ export function closeDayLines(r: DayReport, shopName: string, fmtTime: (tv: numb
   if (r.expired) out.push(t('report.expiredUnpaid', { expired: r.expired }));
   if (r.waiting) out.push(t('report.stillWaiting', { waiting: r.waiting }));
   if (r.first !== undefined && r.last !== undefined) out.push(t('report.firstSaleLastSale', { amount: fmtTime(r.first), amount2: fmtTime(r.last) }));
+  if (cats.length > 1) {
+    out.push('', t('report.byCategory'));
+    for (const c of cats) out.push(`${c.name}: ${moneyText(c.amount, r.main)}`);
+  }
   if (r.items.length) {
     out.push('', t('report.byItem'));
     for (const i of r.items) out.push(`${i.qty} × ${i.name}${i.amount > 0n ? ': ' + moneyText(i.amount, r.main) : ''}`);

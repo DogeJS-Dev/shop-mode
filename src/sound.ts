@@ -51,7 +51,7 @@ export function chime(): void {
 }
 
 /** A short buzz on phones that support it (not iPhone or iPad Safari, which have no Vibration API). */
-export function vibrate(ms: number): void {
+export function vibrate(ms: number | number[]): void {
   try {
     (navigator as Navigator & { vibrate?: (p: number | number[]) => boolean }).vibrate?.(ms);
   } catch {

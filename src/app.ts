@@ -26,10 +26,13 @@ import { renderToday, openDetails } from './ui-today.js';
 import { askPin } from './ui-pin.js';
 import { openReceipt } from './ui-print.js';
 import { StaffGesture } from './staff.js';
-import { itemSuggestions, longPress, openItemSheet } from './ui-items.js';
+import { longPress, openItemSheet } from './ui-items.js';
+import { kindLabel, sampleCount, SHOP_KINDS, starterCatalogue, starterPreview, starterSize, withoutSamples, type ShopKind } from './starter.js';
 import { chime, vibrate } from './sound.js';
 import type { CartLine } from './cart.js';
 import { MAX_ITEMS, type Variant } from './cart.js';
+import { fullLayout, pageAt } from './full.js';
+import { itemByCode, ScanReader } from './scan.js';
 import { itemsOfTab, moveItem, searchItems, TAB_ALL, TAB_FAV, tillTabs, type Catalogue, type Category, type Tab } from './catalogue.js';
 import { personById, managers, type Person } from './people.js';
 import { logged } from './sale.js';
@@ -41,6 +44,8 @@ import { openServing } from './ui-staff.js';
 import { DataCare } from './care.js';
 import { installFirst, restoreBlock } from './ui-data.js';
 import { t } from './i18n.js';
+import { DISPLAY_CHANNEL, stepsNode, type DisplaySnapshot } from './display.js';
+import { DEFAULT_FOOTER } from './config.js';
 
 export interface AppDeps {
   root: HTMLElement;
@@ -71,7 +76,7 @@ export interface AppDeps {
   /** Plays the payment chime (default: a short tone with Web Audio). */
   chime?: () => void;
   /** Vibrates where supported (default: navigator.vibrate). */
-  vibrate?: (ms: number) => void;
+  vibrate?: (ms: number | number[]) => void;
 }
 
 export interface Rate {
@@ -133,6 +138,8 @@ export const RATE_IDLE_MS = 5 * 60_000;
 /** An update waits until the till has been idle this long (no sale, nothing typed, no dialog). */
 export const UPDATE_IDLE_MS = 20_000;
 export const KEY_MAX = 128;
+/** Height of the page dots under full-screen items (CSS .sh-pagenav min-height + gap). */
+const NAV_H = 54;
 
 export class ShopApp {
   cfg: Config;
@@ -175,9 +182,14 @@ export class ShopApp {
   padTab: 'keys' | 'items' = 'keys';
   /** The items grid is in Edit mode (tap a tile to change it). */
   editItems = false;
-  /** First-run suggestions still on offer (ids). */
-  suggestions: string[] = [];
   private staff: StaffGesture | null = null;
+  /** The shop's logo (data URL, kept on this device), '' for none. */
+  logo = '';
+  private displayCh: BroadcastChannel | null = null;
+  private displayKey = '';
+  /** A history entry stands for full screen items (the back gesture leaves it), and back() calls of our own. */
+  private fullPushed = false;
+  private selfBack = 0;
   private ro: ResizeObserver | null = null;
   private custPushed = false;
   todayDay: number;
@@ -219,6 +231,7 @@ export class ShopApp {
     this.items = deps.store.loadItems();
     this.categories = deps.store.loadCategories();
     this.servingId = deps.store.loadUi().serving ?? '';
+    this.logo = deps.store.loadLogo();
     this.feed = new RateFeed(deps.fetchFn, this.now);
     this.feed.seed(deps.store.loadRates() as never);
     this.lock = new PinLock(this.now);
@@ -260,16 +273,26 @@ export class ShopApp {
     this.lastUnit = this.unit();
     this.cart = emptyCart(this.lastUnit);
     this.padTab = this.tillItems().length ? 'items' : 'keys';
+    // 0.7: full screen items, when this device used it last.
+    if (this.padTab === 'items' && deps.store.loadUi().fullItems) this.fullItems = true;
     this.wasOnline = this.online();
     if (this.view === 'till') this.restoreSession();
     this.render();
     // The back gesture (or button) while the customer screen shows returns to the till; the sale stays.
     window.addEventListener('popstate', () => {
+      if (this.selfBack > 0) {
+        this.selfBack--;
+        return;
+      }
       if (this.custPushed) {
         this.custPushed = false;
         if (this.customer) this.showCustomer(false);
+      } else if (this.fullPushed) {
+        this.fullPushed = false;
+        if (this.fullItems && this.view === 'till') this.setFullItems(false, true);
       }
     });
+    if (this.fullItems) this.pushFull();
     window.addEventListener('pagehide', () => this.saveSession());
     // Rotation, Split View, Stage Manager, browser bars coming and going: the keypad is sized again.
     let raf = 0;
@@ -299,6 +322,91 @@ export class ShopApp {
     }
     void this.refreshRate(true);
     if (isStandalone() && this.cfg.address) this.care.maybeAskPersist();
+    // 0.7: a customer display window on a second screen of this computer asks for the current state.
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        this.displayCh = new BroadcastChannel(DISPLAY_CHANNEL);
+        this.displayCh.onmessage = (e: MessageEvent) => {
+          if ((e.data as { hello?: number } | null)?.hello) {
+            this.displayKey = '';
+            this.postDisplay();
+          }
+        };
+      } catch {
+        this.displayCh = null;
+      }
+    }
+  }
+
+  /* ---------- the customer display window (0.7) ---------- */
+
+  /** The shop's thank-you line for the customer (the receipt's last line, unless it only says thank you). */
+  thanksLine(): string {
+    const f = this.cfg.receiptFooter.trim();
+    return f && f !== DEFAULT_FOOTER ? f : '';
+  }
+  /** What the customer display window shows now. */
+  displaySnapshot(): DisplaySnapshot {
+    const snap: DisplaySnapshot = { v: 1, kind: 'idle', shop: this.cfg.shopName, line: this.cfg.receiptLine, logo: this.logo, theme: this.theme(), lines: [], total: '', doge: '', link: '', step: 0, note: '', thanks: this.thanksLine() };
+    const a = this.activeSale();
+    if (a && a.status !== 'cancelled') {
+      snap.total = this.amountText(a);
+      if (a.status === 'paid' || a.status === 'marked') snap.kind = 'paid';
+      else if (a.status === 'expired') snap.kind = 'expired';
+      else {
+        const st = saleState(a);
+        snap.kind = 'pay';
+        snap.link = this.paymentLink(a);
+        const due = dueKoinu(a);
+        snap.doge = groupThousands(formatScaled(due, 8).split('.')[0] ?? '0') + '.' + (formatScaled(due, 8).split('.')[1] ?? '');
+        snap.step = st.kind === 'waiting' ? 0 : 1;
+        if (due !== BigInt(a.koinu)) snap.note = t('till.stillToPayOf') + this.amountText(a);
+        else if (st.kind === 'overpaid') snap.note = t('till.paymentReceivedMoreThan');
+      }
+      return snap;
+    }
+    const unit = this.unit();
+    if (this.pending) {
+      snap.kind = 'tip';
+      snap.lines = this.pending.lines.map((l) => ({ n: l.name === 'Amount' ? t('till.amount2') : l.name, q: l.qty, t: moneyText(BigInt(l.unit) * BigInt(l.qty), this.pending?.currency ?? unit) }));
+      const pt = totalsOf(this.pending.subtotal, { bp: this.cfg.taxBp, included: this.cfg.taxIncluded }, 0n, this.pending.discount);
+      if (pt.discount > 0n) snap.lines.push({ n: t('till.discount'), q: 1, t: '−' + moneyText(pt.discount, this.pending.currency) });
+      if (pt.tax > 0n && !pt.taxIncluded) snap.lines.push({ n: t('till.tax'), q: 1, t: moneyText(pt.tax, this.pending.currency) });
+      snap.total = moneyText(pt.total, this.pending.currency);
+      return snap;
+    }
+    if (this.cart.lines.length || this.entryMinor() !== null) {
+      snap.kind = 'cart';
+      snap.lines = this.cart.lines.map((l) => ({ n: l.name, q: l.qty, t: moneyText(lineTotal(l), unit) }));
+      const m = this.entryMinor();
+      if (m !== null) snap.lines.push({ n: t('till.amount2'), q: 1, t: moneyText(m, unit) });
+      const tot = this.draftTotals();
+      if (tot.discount > 0n) snap.lines.push({ n: t('till.discount'), q: 1, t: '−' + moneyText(tot.discount, unit) });
+      if (tot.tax > 0n && !tot.taxIncluded) snap.lines.push({ n: t('till.tax'), q: 1, t: moneyText(tot.tax, unit) });
+      snap.total = moneyText(tot.total, unit);
+    }
+    return snap;
+  }
+  /** Sends the state to a display window, when it changed. */
+  postDisplay(): void {
+    if (!this.displayCh) return;
+    const snap = this.displaySnapshot();
+    const key = JSON.stringify(snap);
+    if (key === this.displayKey) return;
+    this.displayKey = key;
+    try {
+      this.displayCh.postMessage(snap);
+    } catch {
+      /* closed */
+    }
+  }
+  /** Opens the customer display window (a second screen of this computer). */
+  openDisplay(): void {
+    window.open('./?display', 'dogejs-shop-display', 'popup,width=1024,height=700');
+    window.setTimeout(() => {
+      this.displayKey = '';
+      this.postDisplay();
+    }, 800);
   }
 
   destroy(): void {
@@ -396,6 +504,7 @@ export class ShopApp {
     this.app.dataset.theme = tv;
     this.app.dataset.big = this.cfg.bigText ? '1' : '0';
     this.app.dataset.contrast = this.cfg.contrast ? '1' : '0';
+    this.app.classList.toggle('is-left', this.cfg.leftHand);
     this.deps.onTheme?.(tv);
   }
 
@@ -760,7 +869,7 @@ export class ShopApp {
 
   private paidFeedback(): void {
     if (this.cfg.chime) (this.deps.chime ?? chime)();
-    (this.deps.vibrate ?? vibrate)(180);
+    if (this.cfg.buzz) (this.deps.vibrate ?? vibrate)([120, 60, 120]);
     // A good moment to ask the browser to keep the data: the shop is in real use.
     if (!this.demo) this.care.maybeAskPersist();
   }
@@ -906,8 +1015,8 @@ export class ShopApp {
   private serverPill(): [string, string, string] {
     if (this.demo) return [t('till.simulatedChecks'), 'is-ok', t('till.paymentsAreSimulatedIn')];
     if (!this.serverUrl()) return [t('till.youConfirmPayments'), '', t('till.noAutomaticCheckingCheck')];
-    if (this.server.state === 'paused') return [t('till.checksPaused'), 'is-warn', this.server.message];
-    if (this.server.state === 'bad') return [t('till.serverProblem'), 'is-bad', this.server.message];
+    if (this.server.state === 'paused') return [t('till.checksPaused'), 'is-paused', this.server.message];
+    if (this.server.state === 'bad') return [t('till.checksPaused'), 'is-paused', this.server.message];
     return [this.usesFree() ? t('till.freeService') : t('till.server'), this.server.state === 'ok' ? 'is-ok' : '', this.usesFree() ? t('till.paymentsAreCheckedWith4') : t('till.paymentsAreCheckedWith3')];
   }
 
@@ -987,7 +1096,6 @@ export class ShopApp {
       this.cart = emptyCart(this.lastUnit);
       // Next: "Add your first items" (skippable), unless items exist already (a restored or older till).
       this.view = this.items.length ? 'till' : 'start';
-      this.suggestions = itemSuggestions(this.cfg.currency).map((i) => i.id);
       this.render();
       void this.refreshRate();
       this.care.maybeAskPersist();
@@ -1035,27 +1143,16 @@ export class ShopApp {
   /* --- after setup: "Add your first items" --- */
 
   private renderStart(): void {
-    const sug = itemSuggestions(this.cfg.currency).filter((i) => this.suggestions.includes(i.id));
-    const list = el('ul', { class: 'sh-sugs', id: 'sh-sugs' });
-    for (const it of sug) {
-      list.append(
+    // 0.7: "What do you sell?" One tap puts a ready catalogue on the till (sample items, removable in one tap).
+    const cards = el('div', { class: 'sh-kinds', id: 'sh-kinds', role: 'list' });
+    for (const k of SHOP_KINDS) {
+      cards.append(
         el(
-          'li',
-          { class: 'sh-sug' },
-          el('span', { class: 'sh-item sh-sug-tile' + (it.colour ? ' c-' + it.colour : ''), 'aria-hidden': 'true' }, el('span', { class: 'sh-item-n' }, it.name), el('span', { class: 'sh-item-p' }, moneyText(BigInt(it.price), it.currency))),
-          el('span', { class: 'sh-sug-t' }, el('b', {}, it.name), el('small', {}, moneyText(BigInt(it.price), it.currency))),
-          el('button', { type: 'button', class: 'sh-btn primary sh-sug-add', 'data-sug': it.id, 'aria-label': t('till.add3', { name: it.name }), onclick: () => {
-            this.saveItems([...this.items, { ...it, id: 'i' + it.id.slice(4) + Date.now().toString(36) }]);
-            this.suggestions = this.suggestions.filter((x) => x !== it.id);
-            this.announce(t('till.added', { name: it.name }));
-            this.render();
-            (this.hostBody.querySelector('.sh-sug-add') as HTMLElement | null ?? document.getElementById('sh-start-done'))?.focus({ preventScroll: true });
-          } }, t('till.add2')),
-          el('button', { type: 'button', class: 'sh-iconbtn sh-sug-x', 'data-sug-x': it.id, 'aria-label': t('till.no', { name: it.name }), onclick: () => {
-            this.suggestions = this.suggestions.filter((x) => x !== it.id);
-            this.render();
-            (this.hostBody.querySelector('.sh-sug-add') as HTMLElement | null ?? document.getElementById('sh-start-done'))?.focus({ preventScroll: true });
-          } }, '✕'),
+          'button',
+          { type: 'button', class: 'sh-kind', 'data-kind': k, role: 'listitem', onclick: () => this.useStarter(k) },
+          el('b', { class: 'sh-kind-t' }, kindLabel(k)),
+          el('span', { class: 'sh-kind-p' }, starterPreview(k, 3).join(', ') + '…'),
+          el('small', { class: 'sh-kind-n' }, t('start.items', { n: starterSize(k) })),
         ),
       );
     }
@@ -1071,16 +1168,43 @@ export class ShopApp {
         'div',
         { class: 'sh-setup sh-start', id: 'sh-start-items' },
         el('p', { class: 'sh-eyebrow' }, t('till.step2Of2')),
-        el('h1', { class: 'sh-h' }, t('till.addYourFirstItems')),
-        el('p', { class: 'sh-sub' }, t('till.itemsAreButtonsOn')),
+        el('h1', { class: 'sh-h' }, t('start.title')),
+        el('p', { class: 'sh-sub' }, t('start.sub')),
         this.items.length ? mine : null,
-        sug.length ? el('p', { class: 'sh-label' }, t('till.suggestions')) : null,
-        sug.length ? list : null,
+        this.items.length ? null : cards,
         el('div', { class: 'u-row sh-start-own' }, el('button', { type: 'button', class: 'sh-btn', id: 'sh-start-add', onclick: (e) => openItemSheet(this, null, e.currentTarget as Element) }, t('till.addYourOwnItem'))),
-        el('div', { class: 'sh-setup-go' }, el('button', { type: 'button', class: 'sh-charge', id: 'sh-start-done', onclick: done }, this.items.length ? t('till.openTheTill') : t('till.skipForNow'))),
+        el('div', { class: 'sh-setup-go' }, el('button', { type: 'button', class: this.items.length ? 'sh-charge' : 'sh-btn sh-start-skip', id: 'sh-start-done', onclick: done }, this.items.length ? t('till.openTheTill') : t('start.none'))),
         el('p', { class: 'sh-setup-alt' }, t('till.youCanAlsoType')),
       ),
     );
+  }
+
+  /** Puts a starter catalogue on the till (marked as samples) and opens the till on the items. */
+  useStarter(kind: ShopKind): void {
+    const st = starterCatalogue(kind, this.cfg.currency, Date.now().toString(36));
+    this.saveCategories([...this.categories, ...st.categories]);
+    this.saveItems([...this.items, ...st.items].slice(0, MAX_ITEMS));
+    this.view = 'till';
+    this.padTab = 'items';
+    this.itemTab = '';
+    this.render();
+    this.announce(t('start.added', { n: st.items.length }));
+  }
+
+  /** "Remove sample items": the starter's items (not the ones the owner changed) go, with Undo. */
+  removeSamples(): void {
+    const before = { items: this.items, categories: this.categories };
+    const r = withoutSamples(this.items, this.categories);
+    if (!r.removed) return;
+    this.saveItems(r.items);
+    this.saveCategories(r.categories);
+    this.clearSale(false);
+    this.afterItems();
+    this.undoable(t('start.removed', { n: r.removed }), () => {
+      this.saveCategories(before.categories);
+      this.saveItems(before.items);
+      this.afterItems();
+    });
   }
 
   afterItems(): void {
@@ -1192,6 +1316,13 @@ export class ShopApp {
     }
     const head = el('div', { class: 'sh-items-head' }, el('h2', { class: 'sh-eyebrow', id: 'sh-items-h' }, this.editItems ? t('till.editItems') : t('till.items3')), tools);
     ib.append(head);
+    // 0.7: a starter catalogue is on the till: one tap takes its sample items away again.
+    // Shown until the first sale; after that the button lives in Edit items.
+    const samples = sampleCount(this.items);
+    if (samples && this.editItems) tools.prepend(el('button', { type: 'button', class: 'sh-btn sh-sample-x', id: 'sh-samples-remove', onclick: () => this.removeSamples() }, t('start.removeSamples')));
+    else if (samples && this.allSales().length === 0) {
+      ib.append(el('p', { class: 'sh-sampleline', id: 'sh-samples' }, el('span', {}, t('start.sampleLine', { n: samples })), el('button', { type: 'button', class: 'sh-btn sh-sample-x', id: 'sh-samples-remove', onclick: guarded(() => this.removeSamples()) }, t('start.removeSamples'))));
+    }
     if (this.searchOpen || query) {
       const s = el('input', { type: 'search', id: 'sh-item-search', class: 'sh-itemsearch', autocomplete: 'off', enterkeyhint: 'search', placeholder: t('cat.searchPlaceholder'), 'aria-label': t('cat.searchItems') });
       s.value = this.itemQuery;
@@ -1265,16 +1396,18 @@ export class ShopApp {
     const query = this.itemQuery.trim();
     const items = list ?? (query ? searchItems(this.tillItems(), query) : itemsOfTab(this.catalogue(), this.unit(), tillTabs(this.catalogue(), this.unit()).length ? this.itemTab : TAB_ALL));
     clear(grid);
+    const full = this.fullItems && !this.editItems;
+    const nodes: HTMLElement[] = [];
     const guarded = (fn: (opener: Element) => void) => (e: Event) => {
       const o = e.currentTarget as Element;
       this.guard(t('till.enterTheStaffPin4'), () => fn(o), o);
     };
     // "+ Add item" leads while the catalogue is small; later it lives in Edit items and the catalogue.
     if (this.editItems || (this.items.length < 6 && !query)) {
-      const full = this.items.length >= MAX_ITEMS;
-      grid.append(el('button', { type: 'button', class: 'sh-item sh-additem', id: 'sh-item-add', disabled: full, onclick: guarded((o) => openItemSheet(this, null, o)) }, el('span', { class: 'sh-additem-plus', 'aria-hidden': 'true' }, '+'), el('span', { class: 'sh-item-n' }, full ? t('cat.catalogueFull', { n: MAX_ITEMS }) : t('till.addItem'))));
+      const isFull = this.items.length >= MAX_ITEMS;
+      nodes.push(el('button', { type: 'button', class: 'sh-item sh-additem', id: 'sh-item-add', disabled: isFull, onclick: guarded((o) => openItemSheet(this, null, o)) }, el('span', { class: 'sh-additem-plus', 'aria-hidden': 'true' }, '+'), el('span', { class: 'sh-item-n' }, isFull ? t('cat.catalogueFull', { n: MAX_ITEMS }) : t('till.addItem'))));
     }
-    if (query && items.length === 0) grid.append(el('p', { class: 'sh-items-empty sh-nohits', id: 'sh-item-nohits' }, t('cat.noItemsMatch', { q: query })));
+    if (query && items.length === 0) nodes.push(el('p', { class: 'sh-items-empty sh-nohits', id: 'sh-item-nohits' }, t('cat.noItemsMatch', { q: query })));
     const catOf = new Map(this.categories.map((c) => [c.id, c]));
     items.forEach((it) => {
       const n = this.qtyInCart(it.id);
@@ -1304,7 +1437,7 @@ export class ShopApp {
           this.announce(d < 0 ? t('cat.movedEarlier', { name: it.name }) : t('cat.movedLater', { name: it.name }));
           (this.tillEls?.pad.querySelector(`[data-move="${it.id}:${d}"]`) as HTMLElement | null)?.focus({ preventScroll: true });
         };
-        grid.append(el(
+        nodes.push(el(
           'div',
           { class: 'sh-item-wrap' },
           tile,
@@ -1315,8 +1448,102 @@ export class ShopApp {
             el('button', { type: 'button', class: 'sh-item-mv', 'data-move': `${it.id}:1`, 'aria-label': t('till.moveLater', { name: it.name }), disabled: idx === this.items.length - 1, onclick: () => move(1) }, '›'),
           ),
         ));
-      } else grid.append(tile);
+      } else nodes.push(tile);
     });
+    if (full) {
+      // Full screen: the tiles go into pages sized to the screen (layoutFull, after the grid is on the page).
+      const key = this.itemTab + '|' + query;
+      if (key !== this.fullTabKey) this.fullPage = 0;
+      this.fullTabKey = key;
+      this.fullNodes = nodes;
+      this.fullKey = '';
+      grid.classList.add('sh-pager');
+      this.layoutFull();
+    } else {
+      grid.classList.remove('sh-pager');
+      this.fullNodes = [];
+      grid.append(...nodes);
+    }
+  }
+
+  /** Full screen tiles: what is drawn, the page shown, and the layout it was drawn for. */
+  private fullNodes: HTMLElement[] = [];
+  /** Barcode scanners (they type like a keyboard). */
+  readonly scanner = new ScanReader();
+  fullPage = 0;
+  private fullTabKey = '';
+  private fullKey = '';
+  private fullPages = 1;
+  /** Puts the full-screen tiles into pages that fill the grid (again when the size changes). */
+  layoutFull(): void {
+    const grid = this.itemGrid;
+    if (!grid || !this.fullItems || this.editItems || !grid.classList.contains('sh-pager')) return;
+    const r = grid.getBoundingClientRect();
+    // jsdom and hidden grids measure 0: a sensible tablet size instead.
+    // Measured as if the page dots were not there (they take NAV_H when there is more than one page).
+    const navEl = grid.nextElementSibling as HTMLElement | null;
+    const navShown = !!navEl && navEl.classList.contains('sh-pagenav') && !navEl.hidden;
+    const w = r.width > 40 ? r.width - 10 : 800;
+    const h = r.height > 40 ? r.height - 14 + (navShown ? NAV_H : 0) : 560;
+    const n = this.fullNodes.length;
+    let L = fullLayout(w, h, n, this.cfg.bigText);
+    if (L.pages > 1) L = fullLayout(w, h - NAV_H, n, this.cfg.bigText);
+    const key = [L.cols, L.rows, L.tileH, n, Math.round(w), Math.round(h)].join('x');
+    if (key === this.fullKey) return;
+    this.fullKey = key;
+    this.fullPages = L.pages;
+    this.fullPage = Math.min(this.fullPage, L.pages - 1);
+    grid.style.setProperty('--fc', String(L.cols));
+    grid.style.setProperty('--fh', L.tileH + 'px');
+    clear(grid);
+    for (let p = 0; p < L.pages; p++) {
+      grid.append(el('div', { class: 'sh-page', 'data-page': String(p), ...(L.pages > 1 ? { role: 'group', 'aria-label': t('full.pageOf', { p: p + 1, n: L.pages }) } : {}) }, ...this.fullNodes.slice(p * L.per, (p + 1) * L.per)));
+    }
+    grid.scrollLeft = this.fullPage * grid.clientWidth;
+    if (!grid.dataset.pagerOn) {
+      grid.dataset.pagerOn = '1';
+      let raf = 0;
+      grid.addEventListener('scroll', () => {
+        if (raf) return;
+        raf = window.requestAnimationFrame?.(() => {
+          raf = 0;
+          const pg = pageAt(grid.scrollLeft, grid.clientWidth, this.fullPages);
+          if (pg !== this.fullPage) {
+            this.fullPage = pg;
+            this.drawPageNav();
+          }
+        }) ?? 0;
+      }, { passive: true });
+    }
+    this.drawPageNav();
+  }
+  /** Dots and arrows under the full-screen tiles when there is more than one page. */
+  private drawPageNav(): void {
+    const grid = this.itemGrid;
+    if (!grid) return;
+    let nav = grid.nextElementSibling as HTMLElement | null;
+    if (!nav || !nav.classList.contains('sh-pagenav')) {
+      nav = el('div', { class: 'sh-pagenav', id: 'sh-pagenav' });
+      grid.after(nav);
+    }
+    clear(nav);
+    nav.hidden = this.fullPages < 2;
+    if (this.fullPages < 2) return;
+    const go = (p: number) => {
+      this.fullPage = Math.max(0, Math.min(this.fullPages - 1, p));
+      const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+      if (typeof grid.scrollTo === 'function') grid.scrollTo({ left: this.fullPage * grid.clientWidth, behavior: reduce ? 'auto' : 'smooth' });
+      else grid.scrollLeft = this.fullPage * grid.clientWidth;
+      this.drawPageNav();
+    };
+    const dots = el('span', { class: 'sh-dots', 'aria-hidden': 'true' });
+    for (let p = 0; p < this.fullPages; p++) dots.append(el('i', { class: p === this.fullPage ? 'on' : '' }));
+    nav.append(
+      el('button', { type: 'button', class: 'sh-pagebtn', id: 'sh-page-prev', 'aria-label': t('full.prevPage'), disabled: this.fullPage === 0, onclick: () => go(this.fullPage - 1) }, '‹'),
+      dots,
+      el('span', { class: 'ap-offscreen', 'aria-live': 'polite' }, t('full.pageOf', { p: this.fullPage + 1, n: this.fullPages })),
+      el('button', { type: 'button', class: 'sh-pagebtn', id: 'sh-page-next', 'aria-label': t('full.nextPage'), disabled: this.fullPage >= this.fullPages - 1, onclick: () => go(this.fullPage + 1) }, '›'),
+    );
   }
 
   /** "$3.50", "from $3.00" (sizes), "Ask price" (open price). */
@@ -1345,15 +1572,37 @@ export class ShopApp {
   }
 
   /** Full screen items: the whole screen is the item picker, with a slim bar (count, total, Charge). */
-  setFullItems(on: boolean): void {
+  setFullItems(on: boolean, fromBack = false): void {
     this.fullItems = on;
+    this.fullReturn = false;
     if (on) this.padTab = 'items';
+    // 0.7: the till remembers full screen on this device; the back gesture (Android) leaves it.
+    this.deps.store.patchUi({ fullItems: on });
+    if (on) this.pushFull();
+    else if (this.fullPushed && !fromBack) {
+      this.fullPushed = false;
+      this.selfBack++;
+      try {
+        history.back();
+      } catch {
+        this.selfBack--;
+      }
+    } else if (fromBack) this.fullPushed = false;
     this.renderPad();
     this.updateTill();
     this.announce(on ? t('cat.fullScreenOn') : t('cat.fullScreenOff'));
     const f = document.getElementById('sh-full');
     f?.focus({ preventScroll: true });
     window.requestAnimationFrame?.(() => this.layoutKeys());
+  }
+  private pushFull(): void {
+    if (this.fullPushed) return;
+    try {
+      history.pushState({ shopFull: 1 }, '');
+      this.fullPushed = true;
+    } catch {
+      /* no history (sandboxed frame) */
+    }
   }
   /** The slim bar under the full-screen items. */
   updateFullBar(): void {
@@ -1365,11 +1614,29 @@ export class ShopApp {
     const n = itemCount(this.cart);
     const tot = this.draftTotals();
     const unit = this.unit();
+    const busy = !!this.activeSale() || !!this.pending;
     clear(bar);
+    // The lines of the sale, newest first: "−" takes one off (the last one removes the line, with Undo).
+    const strip = el('ul', { class: 'sh-fstrip', id: 'sh-fstrip', 'aria-label': t('till.itemsInThisSale') });
+    for (const l of this.cart.lines.slice().reverse()) {
+      strip.append(
+        el(
+          'li',
+          { class: 'sh-fchip' },
+          el('button', { type: 'button', class: 'sh-fchip-minus', 'data-minus': l.key, 'aria-label': l.qty > 1 ? t('till.oneLess', { name: l.name }) : t('full.remove', { name: l.name }), disabled: busy, onclick: () => this.setLineQty(l.key, l.qty - 1) }, l.qty > 1 ? '−' : '×'),
+          el('button', { type: 'button', class: 'sh-fchip-t', onclick: (e) => this.openCartSheet(e.currentTarget as Element) }, l.qty > 1 ? el('b', {}, l.qty + '× ') : null, l.name),
+        ),
+      );
+    }
+    const last = !this.cart.lines.length && !busy ? this.lastSale() : null;
+    if (last && repeatCart(last.lines, last.currency, this.items, unit)) {
+      strip.append(el('li', { class: 'sh-fchip' }, el('button', { type: 'button', class: 'sh-fchip-t sh-fchip-repeat', id: 'sh-full-repeat', 'aria-label': t('till.repeatTheLastSale'), onclick: () => this.repeatSale(last) }, t('full.repeat', { amount: this.amountText(last) }))));
+    } else if (!this.cart.lines.length) strip.append(el('li', { class: 'sh-fstrip-empty' }, t('full.tapToAdd')));
     bar.append(
       el('button', { type: 'button', class: 'sh-btn sh-fullbar-cart', id: 'sh-fullbar-cart', disabled: n === 0, 'aria-label': n ? t('till.currentSaleItemsShow', { n }) : t('cat.noItemsYet'), onclick: (e) => this.openCartSheet(e.currentTarget as Element) }, el('b', { id: 'sh-fullbar-n' }, n ? t('cat.itemCount', { n }) : t('cat.noItemsYet'))),
+      strip,
       el('span', { class: 'sh-fullbar-total', id: 'sh-fullbar-total' }, moneyText(tot.total, unit)),
-      el('button', { type: 'button', class: 'sh-charge sh-fullbar-charge', id: 'sh-fullbar-charge', disabled: tot.total <= 0n || !!this.activeSale() || !!this.pending, onclick: () => this.charge() }, tot.total > 0n ? t('till.charge2', { amount: moneyText(tot.total, unit) }) : t('till.charge')),
+      el('button', { type: 'button', class: 'sh-charge sh-fullbar-charge', id: 'sh-fullbar-charge', disabled: tot.total <= 0n || busy, onclick: () => this.charge() }, tot.total > 0n ? t('till.charge2', { amount: moneyText(tot.total, unit) }) : t('till.charge')),
     );
   }
 
@@ -1381,6 +1648,7 @@ export class ShopApp {
   layoutKeys(): void {
     const tv = this.tillEls;
     if (!tv) return;
+    if (this.fullItems) this.layoutFull();
     const kb = tv.pad.querySelector<HTMLElement>('.sh-keysblock');
     if (!kb) return;
     const r = kb.getBoundingClientRect();
@@ -1416,6 +1684,19 @@ export class ShopApp {
     const tgt = e.target as HTMLElement | null;
     if ((tgt && typeof tgt.closest === 'function' && tgt.closest('input, textarea, select, dialog[open]')) || document.querySelector('dialog[open]')) return;
     if (this.activeSale() || this.pending) return;
+    // 0.7: a barcode scanner types the code fast and ends with Enter: the item with that code is added.
+    const sc = this.scanner.feed(e.key, typeof performance !== 'undefined' ? performance.now() : Date.now(), this.entry);
+    if (sc) {
+      e.preventDefault();
+      const it = itemByCode(this.tillItems(), sc.code);
+      this.entry = sc.entryBefore;
+      if (it) this.tapItem(it);
+      else {
+        this.updateTill();
+        this.toast(t('scan.noItem', { code: sc.code }));
+      }
+      return;
+    }
     if (/^[0-9]$/.test(e.key)) this.key(e.key);
     else if (e.key === '.' || e.key === ',') this.key('.');
     else if (e.key === 'Backspace') this.key('back');
@@ -1465,6 +1746,20 @@ export class ShopApp {
     this.announce(t('till.added', { name: variant ? it.name + ' (' + variant.name + ')' : it.name }));
   }
   setLineQty(key: string, qty: number): void {
+    const was = this.cart;
+    const line = was.lines.find((l) => l.key === key);
+    if (line && qty <= 0) {
+      this.undoable(t('undo.removed', { name: line.name }), () => {
+        if (this.activeSale() || this.pending) return;
+        if (this.cart.lines.some((l) => l.key === key)) return;
+        const i = was.lines.indexOf(line);
+        const lines = this.cart.lines.slice();
+        lines.splice(Math.min(i, lines.length), 0, line);
+        this.cart = { ...this.cart, lines };
+        this.updateTill();
+        this.updateBadges();
+      });
+    }
     this.cart = setQty(this.cart, key, qty);
     this.updateTill();
     this.updateBadges();
@@ -1489,6 +1784,30 @@ export class ShopApp {
       tile.setAttribute('aria-label', this.tileLabel(it, n));
     }
   }
+  private toastTimer = 0;
+  /** A short message at the bottom of the screen with an optional action (Undo), gone after `ms`. */
+  toast(text: string, action?: { label: string; run: () => void }, ms = 6000): void {
+    window.clearTimeout(this.toastTimer);
+    this.app.querySelector('.sh-undo')?.remove();
+    const box = el('div', { class: 'sh-undo', id: 'sh-undo', role: 'status' }, el('span', {}, text));
+    if (action) {
+      box.append(el('button', { type: 'button', class: 'sh-undo-btn', id: 'sh-undo-act', onclick: () => {
+        box.remove();
+        window.clearTimeout(this.toastTimer);
+        action.run();
+      } }, action.label));
+    }
+    this.app.append(box);
+    this.toastTimer = window.setTimeout(() => box.remove(), ms);
+  }
+  /** "… · Undo" for a few seconds. */
+  undoable(text: string, undo: () => void): void {
+    this.toast(text, { label: t('undo.undo'), run: () => {
+      undo();
+      this.announce(t('undo.done'));
+    } });
+  }
+
   /** Starts a new cart with the lines of an earlier sale. */
   repeatSale(s: Sale): void {
     if (this.activeSale() || this.pending) return;
@@ -1517,7 +1836,17 @@ export class ShopApp {
     this.discount = d;
     this.updateTill();
   }
-  clearSale(): void {
+  /** Empties the sale being built. `undo`: offer "Sale cleared · Undo" for a few seconds (0.7). */
+  clearSale(undo = true): void {
+    const before = { cart: this.cart, entry: this.entry, note: this.note, discount: this.discount };
+    if (undo && (before.cart.lines.length || before.entry)) {
+      this.undoable(t('undo.saleCleared'), () => {
+        if (this.activeSale() || this.pending || this.cart.lines.length) return;
+        Object.assign(this, before);
+        this.updateTill();
+        this.updateBadges();
+      });
+    }
     this.cart = emptyCart(this.unit());
     this.entry = '';
     this.note = '';
@@ -1611,6 +1940,7 @@ export class ShopApp {
     this.renderSide();
     this.updateFullBar();
     this.saveSession();
+    this.postDisplay();
   }
 
   /** "Last sale $15.71 · Receipt · Repeat" on an empty till: the receipt one tap away after the till moved on. */
@@ -1648,11 +1978,17 @@ export class ShopApp {
       n.className = 'sh-checkline is-on';
       n.append(el('span', { class: 'sh-dot', 'aria-hidden': 'true' }), this.usesFree() ? t('till.paymentsAreCheckedWith2') : t('till.paymentsAreCheckedWith'), change);
     } else if (a.why === 'offline') {
-      n.className = 'sh-checkline is-off';
+      n.className = 'sh-checkline is-paused is-offline';
       n.append(el('span', { class: 'sh-dot', 'aria-hidden': 'true' }), el('b', {}, t('till.offline')), t('till.salesAreSavedOn'));
+    } else if (!this.serverUrl()) {
+      // The owner chose no automatic checking: a plain line, nothing is wrong.
+      n.className = 'sh-checkline is-manual';
+      n.append(el('span', { class: 'sh-dot', 'aria-hidden': 'true' }), t('till.manualLine'), change);
     } else {
-      n.className = 'sh-checkline is-off';
-      n.append(el('span', { class: 'sh-dot', 'aria-hidden': 'true' }), el('b', {}, t('till.automaticCheckingIsOff')), t('till.youWillConfirmPayments', { why: a.why }), change);
+      // 0.7: paused (the free allowance, or the server not answering): calm, and what staff do now.
+      n.className = 'sh-checkline is-paused';
+      n.title = a.why;
+      n.append(el('span', { class: 'sh-dot', 'aria-hidden': 'true' }), el('b', {}, t('till.pausedTitle')), ' ', t('till.pausedDo'), el('button', { type: 'button', class: 'ap-textbtn', id: 'sh-check-change', onclick: (e) => this.openSettings(e.currentTarget as Element, 'sh-s-checking') }, t('till.pausedWhy')));
     }
   }
 
@@ -2064,6 +2400,7 @@ export class ShopApp {
   private custBody: HTMLElement | null = null;
 
   private renderCustomer(): void {
+    this.postDisplay();
     const h = this.custHost;
     const a = this.activeSale();
     const show = this.customer && (!!a || !!this.pending) && this.view === 'till';
@@ -2080,10 +2417,11 @@ export class ShopApp {
       }
     } else if (!show && this.custPushed) {
       this.custPushed = false;
+      this.selfBack++;
       try {
         history.back();
       } catch {
-        /* ignore */
+        this.selfBack--;
       }
     }
     if (!show) {
@@ -2095,12 +2433,12 @@ export class ShopApp {
       return;
     }
     // The head (with the Staff control) stays in place while the sale changes, so a hold in progress is never cut short.
-    const key = [this.cfg.shopName, this.cfg.receiptLine, this.demo ? 'd' : '', this.cfg.pin ? 'p' : ''].join('|');
+    const key = [this.cfg.shopName, this.cfg.receiptLine, this.demo ? 'd' : '', this.cfg.pin ? 'p' : '', this.logo.length].join('|');
     if (!this.custHead || this.custHeadKey !== key || !h.contains(this.custHead)) {
       this.staff?.destroy();
       this.staff = null;
       clear(h);
-      this.custHead = el('div', { class: 'sh-c-head' }, el('span', { class: 'sh-c-brand' }, el('span', { class: 'sh-c-shop' }, this.cfg.shopName || t('till.payWithDogecoin')), this.cfg.receiptLine && !this.demo ? el('small', { class: 'sh-c-line' }, this.cfg.receiptLine) : null), this.demo ? el('span', { class: 'ap-demo' }, t('till.demo')) : null, this.staffControl());
+      this.custHead = el('div', { class: 'sh-c-head' }, this.logo ? el('img', { class: 'sh-c-logo', src: this.logo, alt: '' }) : null, el('span', { class: 'sh-c-brand' }, el('span', { class: 'sh-c-shop' }, this.cfg.shopName || t('till.payWithDogecoin')), this.cfg.receiptLine && !this.demo ? el('small', { class: 'sh-c-line' }, this.cfg.receiptLine) : null), this.demo ? el('span', { class: 'ap-demo' }, t('till.demo')) : null, this.staffControl());
       this.custHeadKey = key;
       this.custBody = el('div', { class: 'sh-c-body' });
       h.append(this.custHead, this.custBody);
@@ -2111,7 +2449,8 @@ export class ShopApp {
     else if (a && (a.status === 'paid' || a.status === 'marked')) {
       const check = el('div', { class: 'sh-check is-big' });
       check.innerHTML = ICON.check;
-      body = el('div', { class: 'sh-c-paid', 'data-state': 'paid' }, check, el('h1', { class: 'sh-c-thanks', id: 'sh-c-thanks' }, t('till.paidThankYou')), ...this.amountBlock(a, ' is-c'), this.autoNewNode(true));
+      const thanks = this.thanksLine();
+      body = el('div', { class: 'sh-c-paid', 'data-state': 'paid' }, check, el('h1', { class: 'sh-c-thanks', id: 'sh-c-thanks' }, t('till.paidThankYou')), ...this.amountBlock(a, ' is-c'), thanks ? el('p', { class: 'sh-c-msg', id: 'sh-c-msg' }, thanks) : null, this.autoNewNode(true));
     } else if (a && a.status === 'expired') {
       body = el('div', { class: 'sh-c-paid', 'data-state': 'expired' }, el('h1', { class: 'sh-c-thanks is-muted' }, t('till.thisPaymentRequestHas')), el('p', { class: 'sh-c-hint' }, t('till.pleaseAskAtThe')));
     } else if (a) {
@@ -2127,7 +2466,9 @@ export class ShopApp {
           { class: 'sh-c-info' },
           ...this.amountBlock(a, ' is-c'),
           el('p', { class: 'sh-c-hint' }, t('till.scanWithYourDogecoin')),
-          el('p', { class: 'sh-c-state is-' + st.kind, id: 'sh-c-state', role: 'status', 'aria-live': 'polite' }, el('span', { class: 'sh-pulse', 'aria-hidden': 'true' }), el('span', {}, line)),
+          // With the steps on screen, "Waiting for payment" is said by them (the line stays for screen readers).
+          el('p', { class: 'sh-c-state is-' + st.kind + (auto && st.kind === 'waiting' ? ' ap-offscreen' : ''), id: 'sh-c-state', role: 'status', 'aria-live': 'polite' }, el('span', { class: 'sh-pulse', 'aria-hidden': 'true' }), el('span', {}, line)),
+          auto ? stepsNode(st.kind === 'waiting' ? 0 : 1) : null,
           auto ? el('p', { class: 'sh-c-auto', id: 'sh-c-auto' }, t('till.thisScreenTurnsGreen')) : null,
         ),
       );

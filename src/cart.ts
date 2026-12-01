@@ -23,7 +23,7 @@ export interface QuickItem {
   /* 0.6.0: the catalogue (all optional, so 0.5 items read as they are) */
   /** Category id (none: "Other"). */
   category?: string;
-  /** A short code staff can type in the search ("FW", "123"). */
+  /** A short code staff can type in the search ("FW", "123"), or a barcode a scanner types (0.7: up to 24 characters). */
   code?: string;
   /** Sizes or variants, each with its own price; tapping the item then asks which one. */
   variants?: Variant[];
@@ -33,6 +33,9 @@ export interface QuickItem {
   favourite?: boolean;
   /** Kept in the catalogue but not shown on the till. */
   hidden?: boolean;
+  /* 0.7.0 */
+  /** Added by a starter catalogue and not changed since ("Remove sample items" takes it away). */
+  sample?: boolean;
 }
 
 /** A size or variant of an item, with its own price (minor units). */
@@ -240,7 +243,7 @@ export function sanitizeItems(raw: unknown): QuickItem[] {
     ids.add(o.id);
     const it: QuickItem = { id: o.id, name: cleanName(o.name), price: o.price as string, currency: o.currency, colour };
     if (typeof o.category === 'string' && /^[\w-]{1,40}$/.test(o.category)) it.category = o.category;
-    if (typeof o.code === 'string' && cleanName(o.code, 12)) it.code = cleanName(o.code, 12);
+    if (typeof o.code === 'string' && cleanName(o.code, 24)) it.code = cleanName(o.code, 24);
     if (Array.isArray(o.variants)) {
       const vs: Variant[] = [];
       for (const v of o.variants.slice(0, 12)) {
@@ -252,6 +255,7 @@ export function sanitizeItems(raw: unknown): QuickItem[] {
     if (ask) it.askPrice = true;
     if (o.favourite === true) it.favourite = true;
     if (o.hidden === true) it.hidden = true;
+    if (o.sample === true) it.sample = true;
     out.push(it);
   }
   return out;

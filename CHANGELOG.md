@@ -2,6 +2,31 @@
 
 Nothing has been published to npm yet, so 0.1.0 is not a published release. The date is when the first version was built.
 
+## 0.7.0 (2026-11-30)
+
+A third sweep for a till a small shop uses every day: big tiles, a two-minute setup, a customer screen with the shop's own logo, receipts and reports people need, and a calm screen when payment checking pauses.
+
+### Added
+- **Full screen items, sized like a real till** (`src/full.ts`): 3 to 6 columns by width (2 on very narrow screens; one fewer with Larger text), rows that fill the height, tiles 92 to 200 px tall with 15 to 24 px names, a stronger category colour; more items than fit become pages (swipe, or the arrows and dots), so tiles never shrink as the catalogue grows. The slim bar lists the sale's lines with "−" (the last one removes the line, with Undo) and "Repeat last sale" when it is empty. The device remembers full screen (`ui.fullItems`); the back gesture (Android) and Escape leave it.
+- **"What do you sell?"** on the first run (`src/starter.ts`): Cafe, Bakery, Market stall, Barber or salon, Bar, Shop or other, each a starter catalogue (10 to 13 items in 3 to 5 categories, favourites, sizes) in the shop's currency, in one tap. Items and categories carry `sample: true`; "Remove sample items" (on the till until the first sale, then in Edit items) takes away the ones not edited since, with Undo. Replaces the three suggestions.
+- **Undo** for Clear sale and for a line taken off the sale (6 seconds).
+- **Barcode scanners** (`src/scan.ts`): keys arriving less than 40 ms apart and ending with Enter are read as a code; the item with that code is added and the scanned digits never reach the amount. Item codes can be 24 characters (were 12).
+- **Customer screen**: the shop's logo (Settings > Shop > Logo, picked on the device, drawn at 256 px, kept in `localStorage` `dogejs.shop.logo` and in backups), three steps (Waiting for payment, Payment seen, Paid), and the receipt's last line as the thank-you line.
+- **Customer display window** (`?display`, `src/display.ts`) for a second monitor on the same computer: welcome, the sale as it is rung up (with tax and discount), the QR code and amount, Paid. It follows the till over a `BroadcastChannel` and keeps nothing. Settings > Selling > Customer display. A second tablet or phone cannot be the display (no server in between); the product page and Settings say so.
+- **Receipts**: logo, a tax or business number line (Settings > Receipts), Email (opens the device's mail app with the receipt text); the item price sits at the right edge.
+- **Reports**: By category on Close the day and on the week/month summaries (names looked up in the catalogue, the rest as Other); **This week** and **This month** on Today (totals, tips, tax, by category, item, staff and day; share or print).
+- **Settings**: Left-handed layout (sale and Charge on the left, items on the right, the full-screen bar mirrored), Vibrate when paid (phones that can; on by default, a double buzz), and **Advanced** (one closed section: payment checking and the free service, confirmations, next sale timing, your own server, sale timeout, exchange rate and price buffer, transaction link, language). A link into Advanced opens it.
+- Delete all sales shows the last backup with **Back up first**; Close the day shows **Back up now** as a button.
+
+### Changed
+- Payment checking paused (the free allowance, or a server not answering) or offline: a calm grey line, "Checking paused. Ask to see "Sent" on the customer's phone, then tap Mark as paid. Why?" (the reason in Why? and the line's title), and the bar pill says "Checking paused" (was a red "Server problem" and a yellow box). A till with no automatic checking by choice says "You confirm each payment: check your wallet, then tap Mark as paid."
+- Settings says, with the free service in use: "The free checking covers about 100 to 150 sales a day. Busier shops can use their own server (Advanced)."
+- The first screen's practice mode is called "Practice first" ("No address needed. Nothing here is real money.").
+- The install card echoes the app icon's purple around the icon (nothing else in the till changes colour).
+- Tile names no longer squeeze under the price in the normal till; the paid panel on the staff side turns green.
+- Backups say `app: 0.7.0`; they may include `logo`. Settings gain `taxNumber`, `leftHand`, `buzz` (defaults for older settings).
+- Tests: 170 to 195; new `e2e/v7.py` (44 checks in Chrome).
+
 ## 0.6.0 (2026-11-30)
 
 A catalogue and a real item picker, staff names, every word in one table, and data that lasts: the shop now keeps its data in IndexedDB, with backups people actually make.

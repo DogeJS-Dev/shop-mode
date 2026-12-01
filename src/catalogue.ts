@@ -8,7 +8,7 @@
  *   price       in the shop's currency, such as 3.50 (may be empty or 0 when ask_price is yes)
  *   category    a category name; new names become new categories
  *   colour      plain, yellow, green, blue, red, purple or grey (default plain)
- *   code        optional short code, up to 12 characters
+ *   code        optional short code or barcode, up to 24 characters
  *   variants    optional sizes with their own prices: Small=3.00|Large=4.50
  *   ask_price   yes/no: the till asks for the price each time
  *   favourite   yes/no: on the Favourites tab
@@ -26,6 +26,8 @@ export interface Category {
   id: string;
   name: string;
   colour: ItemColour;
+  /** 0.7: added by a starter catalogue. */
+  sample?: boolean;
 }
 
 export interface Catalogue {
@@ -41,7 +43,7 @@ export function sanitizeCategories(raw: unknown): Category[] {
     const o = r as Record<string, unknown> | null;
     if (!o || typeof o.id !== 'string' || !/^[\w-]{1,40}$/.test(o.id) || out.some((c) => c.id === o.id)) continue;
     if (typeof o.name !== 'string' || !cleanName(o.name, 24)) continue;
-    out.push({ id: o.id, name: cleanName(o.name, 24), colour: ITEM_COLOURS.includes(o.colour as ItemColour) ? (o.colour as ItemColour) : '' });
+    out.push({ id: o.id, name: cleanName(o.name, 24), colour: ITEM_COLOURS.includes(o.colour as ItemColour) ? (o.colour as ItemColour) : '', ...(o.sample === true ? { sample: true } : {}) });
   }
   return out;
 }
@@ -298,7 +300,7 @@ export function importCsv(text: string, current: Catalogue, currency: Currency, 
     }
     const colourText = get('colour').toLowerCase();
     const colour = (ITEM_COLOURS as readonly string[]).includes(colourText) ? (colourText as ItemColour) : colourText === 'gray' ? 'grey' : '';
-    const code = cleanName(get('code'), 12);
+    const code = cleanName(get('code'), 24);
     const catName = get('category');
     const category = catName ? catByName(catName) : undefined;
     const fields: QuickItem = {

@@ -19,6 +19,9 @@ export interface Receipt {
   shop: string;
   /** The owner's optional line under the shop name (address, phone, website). */
   line: string;
+  /** 0.7: the shop's logo (data URL) and tax or business number, '' when none. */
+  logo: string;
+  taxNumber: string;
   time: number;
   /** A short reference for the sale ("A1B2C"). */
   ref: string;
@@ -47,7 +50,7 @@ export interface Receipt {
 }
 
 /** What the receipt takes from the shop's settings. A string is the shop name alone (0.3 callers). */
-export type ReceiptShop = string | Pick<Config, 'shopName'> & Partial<Pick<Config, 'receiptLine' | 'receiptFooter' | 'explorer'>>;
+export type ReceiptShop = string | (Pick<Config, 'shopName'> & Partial<Pick<Config, 'receiptLine' | 'receiptFooter' | 'explorer' | 'taxNumber'>> & { logo?: string });
 
 export function shortTxid(txid: string): string {
   return txid.length > 16 ? txid.slice(0, 8) + '…' + txid.slice(-6) : txid;
@@ -91,6 +94,8 @@ export function receiptOf(s: Sale, shop: ReceiptShop): Receipt {
   return {
     shop: o.shopName || t('till.receipt'),
     line: o.receiptLine ?? '',
+    logo: 'logo' in o && typeof o.logo === 'string' ? o.logo : '',
+    taxNumber: 'taxNumber' in o && typeof o.taxNumber === 'string' ? o.taxNumber : '',
     time: s.createdAt,
     ref: s.id.slice(-5).toUpperCase(),
     items,
@@ -115,6 +120,7 @@ export function receiptOf(s: Sale, shop: ReceiptShop): Receipt {
 export function receiptText(r: Receipt, fmtTime: (tv: number) => string): string {
   const out: string[] = [r.shop];
   if (r.line) out.push(r.line);
+  if (r.taxNumber) out.push(r.taxNumber);
   out.push(t('receipt.sale', { amount: fmtTime(r.time), ref: r.ref }), '');
   for (const i of r.items) out.push(`${i.qty} x ${i.name}  ${i.amount}`);
   if (r.items.length) out.push('');

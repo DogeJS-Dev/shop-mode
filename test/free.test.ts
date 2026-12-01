@@ -56,8 +56,8 @@ describe('Shop with the free public service', () => {
 
   it('0.4: a payment found by the free service turns the customer screen and the till green together, with the optional chime', async () => {
     let chimes = 0;
-    const buzz: number[] = [];
-    const { app: t, fake, address } = setup('', undefined, { chime: () => void chimes++, vibrate: (ms: number) => void buzz.push(ms) }, { chime: true });
+    const buzz: (number | number[])[] = [];
+    const { app: t, fake, address } = setup('', undefined, { chime: () => void chimes++, vibrate: (ms: number | number[]) => void buzz.push(ms) }, { chime: true });
     const a = t as unknown as Internals;
     a.entry = '12.5';
     a.charge();
@@ -74,7 +74,7 @@ describe('Shop with the free public service', () => {
     expect(cust.textContent).toContain('Paid, thank you');
     expect(document.getElementById('sh-paid-title')?.textContent).toBe('Paid');
     expect(chimes).toBe(1);
-    expect(buzz).toEqual([180]);
+    expect(buzz).toEqual([[120, 60, 120]]); // 0.7: a double buzz, and "Vibrate when paid" can turn it off
     a.destroy();
   });
 
@@ -87,7 +87,10 @@ describe('Shop with the free public service', () => {
     a.charge();
     await a.poll();
     app.newSale();
-    expect(root.querySelector('#sh-checkline')?.textContent).toMatch(/^Automatic checking is off: you will confirm payments yourself \(the free service's (hourly )?allowance is used up until .+\)\. Change$/);
+    // 0.7: calm, and what staff do; the reason is one tap away (Why?) and in the line's title.
+    expect(root.querySelector('#sh-checkline')?.textContent).toBe('Checking paused. Ask to see "Sent" on the customer\'s phone, then tap Mark as paid. Why?');
+    expect(root.querySelector('#sh-checkline')?.className).toContain('is-paused');
+    expect(root.querySelector('#sh-checkline')?.getAttribute('title')).toMatch(/^the free service's (hourly )?allowance is used up until .+/);
     a.entry = '4';
     a.charge();
     expect(root.querySelector('#sh-mark')?.className).toContain('primary');
@@ -130,7 +133,7 @@ describe('Shop with the free public service', () => {
     const { app, root, store } = setup('');
     store.saveConfig({ ...DEFAULT_CONFIG, address: 'nUCAGGgZEPN1QyknmQe1oAku817bQAFKFt', network: 'testnet', manualRates: {} });
     const t = new ShopApp({ root, store, fetchFn: async () => { throw new TypeError('offline'); } });
-    expect(t.app.querySelector('#sh-checkline')?.textContent).toBe('Automatic checking is off: you will confirm payments yourself (no server for the test network). Change');
+    expect(t.app.querySelector('#sh-checkline')?.textContent).toBe('You confirm each payment: check your wallet, then tap Mark as paid. Change');
     t.openSettings(root);
     expect(document.getElementById('sh-free-none')?.textContent).toContain('no free public service for the test network');
     (app as unknown as Internals).destroy();

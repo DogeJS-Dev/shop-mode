@@ -26,7 +26,16 @@ export const KEYS = {
   session: 'dogejs.shop.session',
   /** 0.6 without a database: the catalogue's categories. */
   categories: 'dogejs.shop.categories',
+  /** 0.7: the shop's logo (a small PNG/JPEG data URL), kept on this device only. */
+  logo: 'dogejs.shop.logo',
 } as const;
+
+/** Largest logo kept (characters of its data URL, about 90 KB of image). */
+export const MAX_LOGO = 120_000;
+/** A logo is a PNG, JPEG or WebP data URL of a sensible size; anything else is not shown. */
+export function isLogo(v: unknown): v is string {
+  return typeof v === 'string' && v.length <= MAX_LOGO && /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/]+=*$/.test(v);
+}
 
 /** What a reload brings back: the cart, the typed amount and note, the open sale, a tip being chosen. */
 export interface Session {
@@ -135,6 +144,10 @@ export interface UiFlags {
   installFirstSkipped?: boolean;
   /** 0.6: "Move this shop to the installed app" was put off (ms). */
   moveLater?: number;
+  /** 0.7: this device sells from full screen items. */
+  fullItems?: boolean;
+  /** 0.7: Settings shows its Advanced part open. */
+  advanced?: boolean;
 }
 
 /** Bookkeeping kept in the database. */
@@ -409,11 +422,30 @@ export class Store {
       if (typeof v.folderName === 'string') f.folderName = v.folderName.slice(0, 80);
       if (v.installFirstSkipped === true) f.installFirstSkipped = true;
       if (typeof v.moveLater === 'number') f.moveLater = v.moveLater;
+      if (typeof v.fullItems === 'boolean') f.fullItems = v.fullItems;
+      if (typeof v.advanced === 'boolean') f.advanced = v.advanced;
     }
     return f;
   }
   saveUi(f: UiFlags): boolean {
     return this.write(KEYS.ui, JSON.stringify(f));
+  }
+  /** 0.7: the shop's logo, or '' (none). */
+  loadLogo(): string {
+    const v = this.read(KEYS.logo);
+    return isLogo(v) ? v : '';
+  }
+  saveLogo(v: string): boolean {
+    if (!v) {
+      this.mem.delete(KEYS.logo);
+      try {
+        this.storage?.removeItem(KEYS.logo);
+      } catch {
+        /* blocked */
+      }
+      return true;
+    }
+    return isLogo(v) && this.write(KEYS.logo, v);
   }
   patchUi(p: Partial<UiFlags>): void {
     this.saveUi({ ...this.loadUi(), ...p });

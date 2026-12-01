@@ -1,27 +1,16 @@
 /**
  * Items on the till: the "+ Add item" tile, the add/edit sheet (name, price, a colour from large swatches),
  * Edit mode on the grid (tap a tile to change it, arrows to reorder), press and hold a tile to edit it, and
- * the "Add your first items" step after setup with three suggestions.
+ * the first-run step (0.7: starter catalogues, starter.ts).
  */
 import type { ShopApp } from './app.js';
 import { clear, el } from './dom.js';
-import { CURRENCY_SYMBOL, formatScaled, isFiat, type Currency } from './money.js';
+import { CURRENCY_SYMBOL, formatScaled, isFiat } from './money.js';
 import { cleanName, decimalsOf, ITEM_COLOURS, MAX_ITEMS, moneyText, newKey, parsePrice, type ItemColour, type QuickItem, type Variant } from './cart.js';
 import { duplicateItem, type Category } from './catalogue.js';
 import { t } from './i18n.js';
 
 export const COLOUR_NAME: Record<ItemColour, string> = { '': t('items.plain'), yellow: t('items.yellow'), green: t('items.green'), blue: t('items.blue'), red: t('items.red'), purple: t('items.purple'), grey: t('items.grey') };
-
-/** Three examples for a new till, priced in its currency (DOGE tills: whole DOGE). */
-export function itemSuggestions(c: Currency): QuickItem[] {
-  const fiat = isFiat(c);
-  const p = (cents: number, doge: number) => (fiat ? BigInt(cents) : BigInt(doge) * 100_000_000n).toString();
-  return [
-    { id: 'sug-coffee', name: 'Coffee', price: p(300, 30), currency: c, colour: 'yellow' },
-    { id: 'sug-tea', name: 'Tea', price: p(250, 25), currency: c, colour: 'green' },
-    { id: 'sug-cake', name: 'Cake', price: p(400, 40), currency: c, colour: 'red' },
-  ];
-}
 
 /** Calls `fn` when the node is pressed and held (`ms`) without moving; the click after it is swallowed. */
 export function longPress(node: HTMLElement, fn: () => void, ms = 550): void {
@@ -141,7 +130,7 @@ export function openItemSheet(app: ShopApp, item: QuickItem | null, opener: Elem
     catSel.insertBefore(el('option', { value: c.id }, c.name), catSel.lastElementChild);
     catSel.value = c.id;
   });
-  const code = el('input', { type: 'text', id: 'sh-it-code', maxlength: '12', autocomplete: 'off', autocapitalize: 'characters', class: 'sh-short', placeholder: 'FW' });
+  const code = el('input', { type: 'text', id: 'sh-it-code', maxlength: '24', autocomplete: 'off', autocapitalize: 'characters', class: 'sh-short', placeholder: 'FW' });
   code.value = item?.code ?? '';
   const flag = (id: string, label: string, help: string, on: boolean) => {
     const input = el('input', { type: 'checkbox', class: 'u-switch', id, role: 'switch' });
@@ -196,7 +185,7 @@ export function openItemSheet(app: ShopApp, item: QuickItem | null, opener: Elem
     }
     const extra = {
       ...(catSel.value && catSel.value !== '+new' ? { category: catSel.value } : {}),
-      ...(cleanName(code.value, 12) ? { code: cleanName(code.value, 12) } : {}),
+      ...(cleanName(code.value, 24) ? { code: cleanName(code.value, 24) } : {}),
       ...(vs.length ? { variants: vs } : {}),
       ...(ask ? { askPrice: true } : {}),
       ...(favIn.checked ? { favourite: true } : {}),

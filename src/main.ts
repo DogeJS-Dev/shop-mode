@@ -5,6 +5,7 @@ import { IdbDb } from './db.js';
 import { isStandalone, registerWorker } from './pwa.js';
 import { el } from './dom.js';
 import { t } from './i18n.js';
+import { bootDisplay, isDisplayUrl } from './display.js';
 
 const THEME_COLOR = { light: '#FFFBEF', dark: '#17120A' } as const;
 
@@ -22,6 +23,12 @@ async function openStore(): Promise<Store> {
 async function boot(): Promise<void> {
   const root = document.getElementById('shop-app');
   if (!root) return;
+  // 0.7: the customer display window (a second screen of this computer) shows what the till sends, nothing else.
+  if (isDisplayUrl(location.search)) {
+    root.textContent = '';
+    bootDisplay(root);
+    return;
+  }
   const store = await openStore();
   const html = document.documentElement;
   html.classList.toggle('is-standalone', isStandalone());

@@ -8,7 +8,6 @@ import { DEMO_ADDRESS } from '../src/demo.js';
 import { hashPin } from '../src/pin.js';
 import { receiptOf, receiptText } from '../src/receipt.js';
 import { receiptNode } from '../src/ui-print.js';
-import { itemSuggestions } from '../src/ui-items.js';
 import { installTarget, artFind } from '../src/ui-install.js';
 import { Installer } from '../src/pwa.js';
 import type { Sale } from '../src/sale.js';
@@ -363,27 +362,34 @@ describe('0.4 till: items are obvious', () => {
     p.app.destroy();
   });
 
-  it('first run ends with "Add your first items": three suggestions to accept or dismiss, or skip', () => {
+  it('0.7: first run ends with "What do you sell?": one tap puts a starter catalogue on the till, removable in one tap', () => {
     const storage = mem();
     const t = till({}, { storage });
     t.type('#sh-addr', DEMO_ADDRESS);
     t.click('[data-cur="EUR"]');
     t.click('#sh-start');
     expect(t.app.view).toBe('start');
-    expect(t.root.textContent).toContain('Add your first items');
-    const sug = Array.from(document.querySelectorAll('.sh-sug')).map((n) => n.textContent);
-    expect(sug.length).toBe(3);
-    expect(sug[0]).toContain('Coffee');
-    expect(sug[0]).toContain('€3.00');
-    expect(t.$('#sh-start-done').textContent).toBe('Skip for now');
-    t.click('[data-sug="sug-coffee"]');
-    t.click('[data-sug-x="sug-tea"]');
-    expect(document.querySelectorAll('.sh-sug').length).toBe(1);
-    expect(t.app.items.map((i) => `${i.name} ${i.price} ${i.currency} ${i.colour}`)).toEqual(['Coffee 300 EUR yellow']);
-    expect(t.$('#sh-start-done').textContent).toBe('Open the till');
-    t.click('#sh-start-done');
+    expect(t.root.textContent).toContain('What do you sell?');
+    const kinds = Array.from(document.querySelectorAll('[data-kind]')).map((n) => (n as HTMLElement).dataset.kind);
+    expect(kinds).toEqual(['cafe', 'bakery', 'market', 'barber', 'bar', 'retail']);
+    expect(t.$('#sh-start-done').textContent).toBe('Start with no items');
+    t.click('[data-kind="cafe"]');
     expect(t.app.view).toBe('till');
-    expect(itemSuggestions('DOGE').map((i) => i.price)).toEqual(['3000000000', '2500000000', '4000000000']);
+    expect(t.app.items.length).toBe(13);
+    expect(t.app.items.every((i) => i.sample && i.currency === 'EUR')).toBe(true);
+    expect(t.app.categories.map((c) => c.name)).toEqual(['Coffee', 'Tea & more', 'Bakery', 'Food']);
+    expect(t.app.items[0]).toMatchObject({ name: 'Espresso', price: '300', favourite: true });
+    expect(t.$('#sh-samples').textContent).toContain('13 sample items');
+    // an item the owner edits stops being a sample and stays
+    t.app.saveItems(t.app.items.map((i, k) => (k === 0 ? { id: i.id, name: 'House espresso', price: '280', currency: 'EUR' as const, colour: '' as const, category: i.category } : i)));
+    t.app.afterItems();
+    t.click('#sh-samples-remove');
+    expect(t.app.items.map((i) => i.name)).toEqual(['House espresso']);
+    expect(t.app.categories.map((c) => c.name)).toEqual(['Coffee']);
+    expect(t.$('#sh-samples')).toBeNull();
+    // Undo brings them back
+    t.click('#sh-undo-act');
+    expect(t.app.items.length).toBe(13);
     t.app.destroy();
   });
 });

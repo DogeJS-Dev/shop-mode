@@ -49,6 +49,11 @@ The free service allows 100 requests an hour and 1000 a day per connection, shar
 
 ## On an iPad at the counter
 
+- **First run**: paste the address, choose the currency, then "What do you sell?" (Cafe, Bakery, Market stall, Barber or salon, Bar, Shop or other) puts a starter catalogue on the till in one tap. Its items are samples: "Remove sample items" takes them away again (with Undo) until you edit them.
+- **Full screen items** (the expand button above the items): big tiles that fill the screen, 3 to 6 columns, pages when the menu is long; the bar lists the sale with "−" and Undo, and offers Repeat when it is empty. Shop remembers it on this device; Back or Escape leaves it.
+- **Barcode scanners** that type like a keyboard: put the barcode in an item's Code; a scan adds the item.
+- **Customer display window** (Settings > Selling) for a second monitor on the same computer; a second tablet cannot be the display (no server in between).
+
 - **Back from the customer screen**: the Staff control in the top corner. Hold it for a second (a ring fills) or tap it 3 times; with a staff PIN, tap it and enter the PIN. The back gesture and a reload also return to the till with the sale kept.
 - **Items and the catalogue**: tabs above the items (Favourites first, then your categories, Other, All), a search by name or short code, sizes with their own prices, and items priced at the counter. **Full screen** turns the whole screen into the item picker with a slim bar (items, total, Charge). "Edit items" (or press and hold a tile) changes one item; **Catalogue** (in Edit items or Settings > Selling) manages categories and many items at once, with CSV export and import.
 - **Staff** (Settings > Staff names, off by default): names with optional PINs; "Who is serving?" in the bar; the name goes on each sale, receipt and report. "Only managers can change things" puts Settings, the catalogue, discounts, refunds and deleting sales behind a manager's PIN.
@@ -61,11 +66,14 @@ The free service allows 100 requests an hour and 1000 a day per connection, shar
 - **Today**: totals, by hour, by item, by staff, discounts, a search box (item, note, amount, sale number; "All days" searches every sale) and filters (Paid, Unpaid, Refunded). A quiet reminder appears when the shop data has not been backed up for a week (or as set in Settings).
 - **Your data** (Settings): everything is kept in IndexedDB on this device (one database per browser; on iPhone and iPad the Home Screen app has its own, separate from Safari: install first). Backups (one file, reminders, a folder on computers), Restore with a preview and Undo, a transfer code for settings and the catalogue, monthly reports, an archive for old months and a self-check. See "Where the data lives" below.
 - **Price buffer** (Settings > Exchange rate, off by default): adds 0.5, 1 or 2% to the DOGE amount of each sale to cover price moves while the customer pays; the sale's stored rate includes it, so receipts add up.
-- **Larger text** and **High contrast** (Settings > Appearance).
+- **Larger text**, **High contrast** and **Left-handed layout** (Settings > Appearance); **Vibrate when paid** beside Chime (Settings > Payments).
+- **Logo and receipts**: Settings > Shop > Logo (kept on the device and in backups) shows on the customer screen and receipts; Settings > Receipts adds a tax or business number line. Receipts can be emailed from the device's mail app.
+- **Reports**: Close the day adds By category; Today has This week and This month.
+- **When checking pauses** (the free service's allowance, a server not answering, offline) the line above Charge says so calmly and what to do: see "Sent" on the customer's phone, then Mark as paid. The free service covers about 100 to 150 sales a day; busier shops add their own server in Settings > Advanced.
 
 ## Where the data lives
 
-From 0.6 the till keeps its data in an IndexedDB database `dogejs-shop` (schema 1: `kv` for settings, catalogue and bookkeeping; `sales` with indexes on `createdAt` and `status`; `archive`; `snapshots`). The first 0.6 open moves the 0.5 localStorage data over, reads it back and keeps the old copy (removed after 30 days and a backup). Small per-device values stay in localStorage (`dogejs.shop.rates`, `polls`, `session`, `ui`, and a copy of `config`). The browser decides how long data is kept: `navigator.storage.persist()` is asked at good moments and Settings shows the answer. Each device and each browser keeps its own shop; nothing is sent anywhere. Back up.
+From 0.6 the till keeps its data in an IndexedDB database `dogejs-shop` (schema 1: `kv` for settings, catalogue and bookkeeping; `sales` with indexes on `createdAt` and `status`; `archive`; `snapshots`). The first 0.6 open moves the 0.5 localStorage data over, reads it back and keeps the old copy (removed after 30 days and a backup). Small per-device values stay in localStorage (`dogejs.shop.rates`, `polls`, `session`, `ui`, from 0.7 `logo`, and a copy of `config`). The browser decides how long data is kept: `navigator.storage.persist()` is asked at good moments and Settings shows the answer. Each device and each browser keeps its own shop; nothing is sent anywhere. Back up.
 
 ## Translating
 
@@ -81,6 +89,7 @@ Everything is a named export of `@dogejs/shop` (no DOM is touched on import):
 - `history`, `receipt`, `csv`, `totals`: the day report (totals, average, by hour, by item, discounts), the close-the-day summary, receipts, CSV.
 - `store`, `db`, `config`, `backup`, `pin`: storage (`Store.open(localStorage, IdbDb, now)`; `new Store(localStorage)` as in 0.5), the IndexedDB and in-memory databases, the move from 0.5 (`migrateLegacy`), settings, backup and restore (version 2), the staff PIN (PBKDF2-SHA256, a convenience lock).
 - `catalogue`, `people`, `i18n`: categories, tabs, search, bulk price changes, the catalogue CSV; staff and roles; `t()` and the `Intl` formats.
+- `full`, `scan`, `starter`, `display` (0.7): the full-screen tile layout (`fullLayout`), the barcode scanner reader (`ScanReader`, `itemByCode`), starter catalogues (`starterCatalogue`, `withoutSamples`), the customer display window (`drawDisplay`, `DisplaySnapshot`).
 - `servers`, `secrets`, `qr`, `demo`, `pwa`: server checks, the guard that refuses private keys and recovery phrases, QR drawing, demo data, install and wake-lock helpers.
 
 `dist/shop.js` is the till itself (an IIFE), not an API.
@@ -97,23 +106,25 @@ Real captures of the till (made with `tools/capture/shop.py` outside this packag
 - `shop-paid.webp`: "Paid, thank you" on the customer view.
 - `shop-receipt.webp`: a receipt with Share and Print.
 - `shop-fullscreen.webp`, `shop-catalogue.webp`, `shop-backup.webp` (0.6): full-screen items, the Catalogue manager, Settings > Your data.
+- `shop-starter.webp`, `shop-display.webp` (0.7): "What do you sell?" on the first run, the customer display window.
 
 ## Tests
 
 ```sh
-npm test          # 170 unit and jsdom tests (incl. the string table check)
+npm test          # 195 unit and jsdom tests (incl. the string table check)
 npm run typecheck
 python3 shop-mode/e2e/matrix.py PORT   # device matrix in headless Chrome (strict server on PORT)
 python3 shop-mode/e2e/layout.py PORT [OUT]  # 49 real iPad/phone viewport sizes: keypad shape, overlaps, Charge
 python3 shop-mode/e2e/touch.py PORT [OUT]   # touch on iPad and iPhone profiles: Staff control, PIN, items, install
 python3 shop-mode/e2e/pwa.py PORT SPARE_PORT
 python3 shop-mode/e2e/data.py PORT [--perf]   # real IndexedDB: the 0.5 move, 50,000 sales, long session, midnight, two tabs
+python3 shop-mode/e2e/v7.py PORT [OUT]        # 0.7: full-screen tiles on 5 sizes, pages, Back, Undo, scanner, starter, display window, left-handed
 python3 shop-mode/site/icons.py        # redraws every icon size and launch image from one vector
 ```
 
 ## Status
 
-Version 0.6.0, not published to npm. Tested with unit tests and in headless Chrome against simulated and fake servers. It has not been installed on a real iPad or iPhone, used with a real receipt printer, or used with a real payment. Without a server the seller confirms each payment in their own wallet.
+Version 0.7.0, not published to npm. Tested with unit tests and in headless Chrome against simulated and fake servers. It has not been installed on a real iPad or iPhone, used with a real receipt printer, or used with a real payment. Without a server the seller confirms each payment in their own wallet.
 
 ## Licence
 
