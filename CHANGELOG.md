@@ -2,6 +2,11 @@
 
 Nothing has been published to npm yet, so 0.1.0 is not a published release. The date is when the first version was built.
 
+## 0.8.1 (2026-12-03)
+
+### Changed
+- The free public services are now a pool: Dogechain.com and SoChain are asked first, BlockCypher and Blockchair after. When one is at its limit or not answering, the next one answers, so the page keeps working. (backends 0.4.0)
+
 ## 0.8.0 (2026-12-01)
 
 Five things a busy small shop asks for, each off or out of sight until wanted: sold out and stock, tables and tabs, refunds done properly, drag to reorder, and options on items; then ten pieces of polish from using it.

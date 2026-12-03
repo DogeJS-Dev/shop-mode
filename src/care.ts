@@ -17,7 +17,7 @@ import { sanitizeConfig, type Config } from './config.js';
 import { sanitizeItems, type QuickItem } from './cart.js';
 import { sanitizeCategories, type Category } from './catalogue.js';
 
-export const APP_VERSION = '0.8.0';
+export const APP_VERSION = '0.8.1';
 /** Months older than this many are offered for the archive. */
 export const ARCHIVE_AFTER_MONTHS = 3;
 /** Transfer codes start with this (the version of the code's format). */
